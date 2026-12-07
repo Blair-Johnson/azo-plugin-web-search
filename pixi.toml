@@ -1,0 +1,37 @@
+[workspace]
+name = "azo-plugin-web-search"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "osx-64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+python = ">=3.11,<3.14"
+zstd = "*"
+pytest = ">=8.0"
+ruff = ">=0.8"
+
+[pypi-dependencies]
+azo-web-search = { path = ".", editable = true }
+ddgs = ">=9.0"
+curl-cffi = ">=0.10"
+camoufox = ">=0.4"
+trafilatura = ">=2.0"
+markdownify = ">=0.14"
+beautifulsoup4 = ">=4.12"
+lxml = ">=5.0"
+
+[tasks]
+install = "python -m azo_web_search.setup"
+worker = "python -m azo_web_search.worker"
+test = "pytest -q tests/test_sidecar_*.py"
+test-host = "bash scripts/test-host.sh"
+lint = "ruff check plugin src tests"
+
+[tool.agent-zoo.plugin]
+name = "azo-plugin-web-search"
+common = ["plugin/web_search.py"]
+
+# All scraping/browser dependencies live in this plugin's private Pixi workspace,
+# never merged into the host Agent Zoo Python environment.
+[tool.agent-zoo.plugin.workspace]
+setup-task = "install"

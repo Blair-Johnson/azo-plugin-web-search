@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "azo-web-search"
+version = "0.1.0"
+description = "Private sidecar worker for the Agent Zoo web search and Camoufox browsing plugin."
+requires-python = ">=3.11"
+dependencies = [
+    "ddgs>=9.0",
+    "curl-cffi>=0.10",
+    "camoufox>=0.4",
+    "trafilatura>=2.0",
+    "markdownify>=0.14",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501"]
