@@ -490,7 +490,97 @@ def test_sidecar_client_ndjson_roundtrip(tmp_path: Path) -> None:
         python_executable=sys.executable,
     )
     try:
-        res = client.call("browser_close", {"config": {}}, timeout=10.0)
+        res = client.rpc("browser_close", {"config": {}}, timeout=10.0)
         assert "No active Camoufox browser" in res["message"]
     finally:
         client.close()
+
+
+def test_plugin_passes_agent_zoo_sans_io_audit() -> None:
+    from agent_zoo.testing import audit_module_sans_io
+
+    plugin_path = Path(__file__).resolve().parents[1] / "plugin" / "web_search.py"
+    violations = audit_module_sans_io(plugin_path)
+    assert violations == [], f"Sans-I/O violations: {violations}"
+
+
+def test_sidecar_client_startup_crash_fails_fast_with_stderr(tmp_path: Path) -> None:
+    import time as _time
+
+    mod = _load_plugin_module()
+    bad_root = tmp_path / "broken_plugin"
+    (bad_root / "src" / "azo_web_search").mkdir(parents=True)
+    (bad_root / "src" / "azo_web_search" / "__init__.py").write_text("", encoding="utf-8")
+    (bad_root / "src" / "azo_web_search" / "worker.py").write_text(
+        "import sys; sys.stderr.write('BOOM_IMPORT_ERROR\\n'); sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    client = mod.SidecarClient(
+        root=bad_root,
+        profile_dir=tmp_path / "profile",
+        python_executable=sys.executable,
+    )
+    t0 = _time.monotonic()
+    try:
+        try:
+            client.rpc("web_search", {"query": "hi"}, timeout=10.0)
+            raise AssertionError("Expected RuntimeError on sidecar startup crash")
+        except RuntimeError as exc:
+            elapsed = _time.monotonic() - t0
+            assert elapsed < 5.0, f"Startup crash deadlocked ({elapsed:.1f}s): {exc}"
+            assert "BOOM_IMPORT_ERROR" in str(exc)
+    finally:
+        client.close()
+
+
+def test_detached_browser_act_download_finalizes_nested_progress_buffer(tmp_path: Path) -> None:
+    mod = _load_plugin_module()
+    box = PluginConfigBox(
+        mod.REPO_PLUGIN_NAME,
+        config_filename=mod.CONFIG_FILENAME,
+        state_root=tmp_path,
+        default={mod.PLUGIN_NAME: dict(mod.DEFAULT_SETTINGS)},
+        validate=mod._validate_config_doc,
+    )
+    state = State()
+    state.buffer_manager = BufferManager()
+    act_tool = mod.BrowserActTool(box, {})
+    handler = mod.WebSearchCompletionHandler()
+
+    tc = ToolCall(
+        id="tc_act_dl",
+        name="browser_act",
+        raw_args='{"action": "click", "ref": "e1", "save_path": "out.tar.gz"}',
+        parsed_args={"action": "click", "ref": "e1", "save_path": "out.tar.gz"},
+    )
+    tc.waiting_op = "op_act_dl"
+    emitted: list[Any] = []
+    assert act_tool.on_deadline(tc, state, emitted.append) is True
+    assert tc.result is not None and "buffer=" in tc.result
+    buf_id = tc.result.rsplit("buffer=", 1)[1].strip()
+    buf = state.buffer_manager.get(buf_id)
+    assert buf is not None
+
+    handler.handle(
+        IoCompleted(
+            op_id="op_act_dl",
+            tag=mod.IO_TAG,
+            value={
+                "url": "https://example.com/files",
+                "title": "Files",
+                "snapshot": "- document:",
+                "blocked": False,
+                "download": {
+                    "url": "https://example.com/out.tar.gz",
+                    "path": str(tmp_path / "out.tar.gz"),
+                    "bytes_written": 2 * 1024 * 1024,
+                    "content_type": "application/gzip",
+                },
+            },
+        ),
+        state,
+        emitted.append,
+    )
+    assert "status: completed" in buf.text
+    assert "size: 2.0 MiB" in buf.text
+    assert str(tmp_path / "out.tar.gz") in buf.text

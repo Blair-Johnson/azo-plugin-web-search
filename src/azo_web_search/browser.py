@@ -11,22 +11,28 @@ from pathlib import Path
 import queue
 import re
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 from azo_web_search.fetch import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
     MAX_BINARY_ATTACHMENT_BYTES,
+    MAX_REDIRECTS,
     CurlCffiFetcher,
     _filename_from_url,
     _is_binary_attachment_mime,
+    commit_temp_file,
+    create_temp_part_file,
     extract_markdown,
     inspect_page_gate,
+    is_directory_save_target,
     preflight_download_path,
     resolve_download_path,
 )
-from azo_web_search.security import canonicalize_url, extract_domain, validate_url
+from azo_web_search.security import UnsafeURLError, canonicalize_url, extract_domain, validate_url
 
 _BINARY_OR_STATIC_EXTENSIONS: frozenset[str] = frozenset({
     ".png",
@@ -80,13 +86,25 @@ _ARIA_PREFIX_RE = re.compile(r"^(\s*-\s+)(.*)$")
 _ARIA_NODE_RE = re.compile(r'^([a-zA-Z]+)(?:\s+"((?:\\.|[^"\\])*)")?(.*)$')
 
 
+class HandoffUnavailableError(RuntimeError):
+    """Raised when launching a visible headed browser fails (e.g. stale DISPLAY/Wayland socket)."""
+
+
 def gui_display_available() -> bool:
     """Return True if opening a visible browser window is likely supported."""
     if sys.platform == "darwin":
         # Non-SSH macOS desktop sessions support Cocoa windows; SSH sessions usually don't.
         return not (os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
     if sys.platform.startswith("linux"):
-        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        if os.environ.get("DISPLAY"):
+            return True
+        wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
+        if wayland:
+            sock = Path(wayland) if os.path.isabs(wayland) else (
+                Path(os.environ["XDG_RUNTIME_DIR"]) / wayland if os.environ.get("XDG_RUNTIME_DIR") else None
+            )
+            return bool(sock is not None and sock.exists())
+        return False
     return True
 
 
@@ -205,9 +223,30 @@ def _collect_frame_urls(page: Any) -> list[str]:
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _resolve_default_dl_dir(default_download_dir: str, fallback: Path, cwd: str) -> str:
+    raw = str(default_download_dir or "").strip()
+    if not raw:
+        return str(fallback)
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return str(p)
+    base = Path(cwd).expanduser() if cwd else Path.cwd()
+    return str(base / p)
 
 
 class CamoufoxManager:
@@ -232,9 +271,11 @@ class CamoufoxManager:
         self._context: Any = None
         self._page: Any = None
         self._is_headless: bool = True
+        self._allow_private_network: bool = False
         self._base_launch_options: dict[str, Any] | None = None
         self._refs: dict[str, dict[str, Any]] = {}
         self._last_used: float = time.monotonic()
+        self._active_ops: int = 0
         self._preferred_urls: set[str] = self._load_preferred_urls()
 
         # Playwright's sync API is thread-affine: every browser lifecycle and
@@ -254,9 +295,19 @@ class CamoufoxManager:
                     daemon=True,
                 )
                 self._actor_thread.start()
+        def _wrapped() -> Any:
+            with self._lock:
+                self._active_ops += 1
+            try:
+                return fn()
+            finally:
+                with self._lock:
+                    self._active_ops = max(0, self._active_ops - 1)
+                    self._last_used = time.monotonic()
+
         box: list[Any] = []
         done = threading.Event()
-        self._work_q.put((fn, box, done))
+        self._work_q.put((_wrapped, box, done))
         done.wait()
         ok, payload = box[0]
         if not ok:
@@ -313,16 +364,19 @@ class CamoufoxManager:
 
     def _load_or_create_fingerprint_options(self) -> dict[str, Any]:
         """Pin launch options/config per profile so headless and headed match."""
+        # Match the host OS so fonts and platform signals stay natural for personal browsing.
+        host_os = "macos" if sys.platform == "darwin" else ("windows" if sys.platform.startswith("win") else "linux")
         if self.fingerprint_file.is_file():
             try:
                 data = json.loads(self.fingerprint_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    if data.get("os") != host_os:
+                        data["os"] = host_os
+                        _atomic_write_json(self.fingerprint_file, data)
                     return data
             except Exception:
                 pass
 
-        # Match the host OS so fonts and platform signals stay natural for personal browsing.
-        host_os = "macos" if sys.platform == "darwin" else ("windows" if sys.platform.startswith("win") else "linux")
         pinned: dict[str, Any] = {
             "os": host_os,
             "humanize": True,
@@ -399,6 +453,11 @@ class CamoufoxManager:
             cm = Camoufox(from_options=run_opts, persistent_context=True)
 
         context = cm.__enter__()
+        if callable(getattr(context, "route", None)):
+            try:
+                context.route("**/*", self._route_guard_locked)
+            except Exception:
+                pass
         self._cm = cm
         self._context = context
         self._is_headless = bool(headless)
@@ -407,6 +466,26 @@ class CamoufoxManager:
         self._refs = {}
         self._last_used = time.monotonic()
         return context
+
+    def _route_guard_locked(self, route: Any) -> None:
+        """Abort Playwright requests (redirects, iframes, XHR/fetch) targeting blocked private hosts."""
+        try:
+            req_url = str(getattr(getattr(route, "request", None), "url", "") or "")
+        except Exception:
+            req_url = ""
+        if req_url.startswith(("http://", "https://")):
+            try:
+                validate_url(req_url, allow_private_network=self._allow_private_network)
+            except UnsafeURLError:
+                try:
+                    route.abort("blockedbyclient")
+                except Exception:
+                    pass
+                return
+        try:
+            route.continue_()
+        except Exception:
+            pass
 
     def _ensure_page_locked(self, *, headless: bool = True, initial_url: str | None = None) -> Any:
         self._open_context_locked(headless=headless, initial_url=initial_url)
@@ -427,7 +506,7 @@ class CamoufoxManager:
             except Exception:
                 pass
 
-    def close(self) -> str:
+    def close(self, *, shutdown_actor: bool = False) -> str:
         def _do() -> str:
             with self._lock:
                 was_open = self._cm is not None
@@ -435,19 +514,29 @@ class CamoufoxManager:
                 return "Camoufox browser closed and profile saved." if was_open else "No active Camoufox browser was open."
 
         with self._actor_lock:
-            has_actor = self._actor_thread is not None and self._actor_thread.is_alive()
+            actor = self._actor_thread
+            has_actor = actor is not None and actor.is_alive()
         if not has_actor:
             return _do()
-        return str(self._run_on_actor(_do))
+        msg = str(self._run_on_actor(_do))
+        if shutdown_actor:
+            box: list[Any] = []
+            done = threading.Event()
+            self._work_q.put((None, box, done))
+            done.wait(timeout=2.0)
+            with self._actor_lock:
+                if self._actor_thread is actor:
+                    self._actor_thread = None
+        return msg
 
     def maybe_reap_idle(self, idle_seconds: float) -> bool:
         with self._lock:
-            if self._cm is None or (time.monotonic() - self._last_used) < idle_seconds:
+            if self._cm is None or self._active_ops > 0 or (time.monotonic() - self._last_used) < idle_seconds:
                 return False
 
         def _do() -> bool:
             with self._lock:
-                if self._cm is None:
+                if self._cm is None or self._active_ops > 1:
                     return False
                 if (time.monotonic() - self._last_used) >= idle_seconds:
                     self._close_locked()
@@ -476,7 +565,15 @@ class CamoufoxManager:
 
         # Flush headless profile cleanly before launching headed directly to url (no about:blank flash).
         self._close_locked()
-        page = self._ensure_page_locked(headless=False, initial_url=url)
+        try:
+            page = self._ensure_page_locked(headless=False, initial_url=url)
+        except Exception as exc:
+            self._close_locked()
+            if on_progress is not None:
+                on_progress({"kind": "handoff_failed", "reason": reason, "domain": domain, "url": url})
+            raise HandoffUnavailableError(
+                f"Could not open visible browser window for {domain}: {exc}"
+            ) from exc
         capture = HandoffCapture(url=url)
         closed_evt = threading.Event()
         last_snap_at = 0.0
@@ -580,6 +677,7 @@ class CamoufoxManager:
         allow_private_network: bool = False,
     ) -> dict[str, Any]:
         """Relaunch headless on the saved profile, preserving captured POST/SPA results if GET diverges."""
+        self._allow_private_network = allow_private_network
         page = self._ensure_page_locked(headless=True)
         resumed_url = validate_url(capture.url, allow_private_network=allow_private_network)
         resp = page.goto(resumed_url, wait_until=wait_until, timeout=45_000)
@@ -587,6 +685,8 @@ class CamoufoxManager:
         if callable(getattr(page, "wait_for_timeout", None)):
             page.wait_for_timeout(500)
         h_url, h_title, h_html, h_md = self._read_page_state_locked(page)
+        if h_url.startswith(("http://", "https://")):
+            validate_url(h_url, allow_private_network=allow_private_network)
         h_gate = inspect_page_gate(
             status=status,
             url=h_url,
@@ -674,6 +774,7 @@ class CamoufoxManager:
     ) -> dict[str, Any]:
         target = validate_url(url, allow_private_network=allow_private_network)
         with self._lock:
+            self._allow_private_network = allow_private_network
             page = self._ensure_page_locked(headless=True)
             resp = page.goto(target, wait_until="commit" if _looks_like_binary_or_static_asset(target) else "domcontentloaded", timeout=45_000)
             status = int(resp.status) if resp is not None and getattr(resp, "status", None) else 200
@@ -681,12 +782,31 @@ class CamoufoxManager:
             resp_ct = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "").lower()
             binary_mime = _is_binary_attachment_mime(resp_ct, target)
             if binary_mime is not None and resp is not None and callable(getattr(resp, "body", None)):
+                final_bin_url = validate_url(
+                    str(getattr(resp, "url", "") or target),
+                    allow_private_network=allow_private_network,
+                )
+                filename = _filename_from_url(final_bin_url, binary_mime)
+                declared_cl = CurlCffiFetcher._parse_content_length(resp_headers)
+                limit_mib = MAX_BINARY_ATTACHMENT_BYTES // (1024 * 1024)
+                if declared_cl is not None and declared_cl > MAX_BINARY_ATTACHMENT_BYTES:
+                    size_mib = declared_cl / (1024 * 1024)
+                    return {
+                        "url": final_bin_url,
+                        "title": filename,
+                        "status": status,
+                        "tier": "camoufox",
+                        "content": (
+                            f"File is {size_mib:.1f} MiB ({binary_mime}), which exceeds the {limit_mib} MiB "
+                            "inline attachment limit. Pass save_path to save it to disk instead."
+                        ),
+                        "blocked": False,
+                        "handoff_used": False,
+                        "attachments": [],
+                    }
                 raw_bytes = bytes(resp.body())
-                filename = _filename_from_url(target, binary_mime)
-                final_bin_url = str(getattr(resp, "url", "") or target)
                 if len(raw_bytes) > MAX_BINARY_ATTACHMENT_BYTES:
                     size_mib = len(raw_bytes) / (1024 * 1024)
-                    limit_mib = MAX_BINARY_ATTACHMENT_BYTES // (1024 * 1024)
                     return {
                         "url": final_bin_url,
                         "title": filename,
@@ -713,7 +833,7 @@ class CamoufoxManager:
                             "data": base64.b64encode(raw_bytes).decode("ascii"),
                             "mime_type": binary_mime,
                             "filename": filename,
-                            "source_url": target,
+                            "source_url": final_bin_url,
                         }
                     ],
                 }
@@ -743,18 +863,30 @@ class CamoufoxManager:
                         "blocked": True,
                         "block_reason": gate.reason,
                     }
-                capture = self._handoff_to_user_locked(
-                    final_url,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    capture = self._handoff_to_user_locked(
+                        final_url,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                except HandoffUnavailableError as exc:
+                    return {
+                        "url": final_url,
+                        "title": title,
+                        "status": status,
+                        "tier": "camoufox",
+                        "content": "",
+                        "blocked": True,
+                        "block_reason": str(exc),
+                    }
                 handoff_used = True
                 # If the headed session already reached an unlocked page (including POST results),
                 # return that captured content directly instead of clobbering it with a fresh GET.
+                resumed_target = validate_url(capture.url, allow_private_network=allow_private_network)
                 if capture.unlocked and capture.markdown.strip():
-                    self.mark_url_preferred(capture.url)
+                    self.mark_url_preferred(resumed_target)
                     return {
-                        "url": capture.url,
+                        "url": resumed_target,
                         "title": capture.title,
                         "status": 200,
                         "tier": "camoufox",
@@ -764,11 +896,13 @@ class CamoufoxManager:
                         "handoff_reason": "verification",
                     }
                 page = self._ensure_page_locked(headless=True)
-                resp = page.goto(capture.url, wait_until="domcontentloaded", timeout=45_000)
+                resp = page.goto(resumed_target, wait_until="domcontentloaded", timeout=45_000)
                 status = int(resp.status) if resp is not None and getattr(resp, "status", None) else 200
                 if callable(getattr(page, "wait_for_timeout", None)):
                     page.wait_for_timeout(500)
                 final_url, title, html, markdown = self._read_page_state_locked(page)
+                if final_url.startswith(("http://", "https://")):
+                    validate_url(final_url, allow_private_network=allow_private_network)
                 gate = inspect_page_gate(
                     status=status,
                     url=final_url,
@@ -848,6 +982,7 @@ class CamoufoxManager:
             preflight_download_path(save_path, cwd=cwd, overwrite=overwrite)
         target = validate_url(url, allow_private_network=allow_private_network)
         with self._lock:
+            self._allow_private_network = allow_private_network
             page = self._ensure_page_locked(headless=True)
             captured_dl: list[Any] = []
             can_listen = callable(getattr(page, "on", None)) and callable(getattr(page, "remove_listener", None))
@@ -870,13 +1005,14 @@ class CamoufoxManager:
                         while not captured_dl and time.monotonic() < deadline:
                             page.wait_for_timeout(100)
                 if captured_dl:
-                    dl_base = cwd if save_path else (default_download_dir or str(self.downloads_dir))
+                    dl_base = cwd if save_path else _resolve_default_dl_dir(default_download_dir, self.downloads_dir, cwd)
                     dl_info = self._save_playwright_download(
                         captured_dl[0],
                         path=save_path,
                         cwd=dl_base,
                         overwrite=overwrite,
                         max_bytes=max_bytes,
+                        allow_private_network=allow_private_network,
                         on_progress=on_progress,
                     )
                     return {
@@ -915,11 +1051,20 @@ class CamoufoxManager:
                         "blocked": True,
                         "block_reason": gate.reason,
                     }
-                capture = self._handoff_to_user_locked(
-                    final_url,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    capture = self._handoff_to_user_locked(
+                        final_url,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                except HandoffUnavailableError as exc:
+                    return {
+                        "url": final_url,
+                        "title": title,
+                        "snapshot": "",
+                        "blocked": True,
+                        "block_reason": str(exc),
+                    }
                 return self._resume_browser_after_handoff_locked(
                     capture,
                     wait_until=wait_until,
@@ -973,8 +1118,16 @@ class CamoufoxManager:
             role = meta["role"]
             name = meta["name"]
             nth = int(meta["nth"])
-            loc = page.get_by_role(role, name=name, exact=True) if name else page.get_by_role(role)
+            if name:
+                loc = page.get_by_role(role, name=name, exact=True)
+            else:
+                loc = page.get_by_role(role, name=re.compile(r"^$"))
             return loc.nth(nth)
+        if re.fullmatch(r"e\d+", ref):
+            raise ValueError(
+                f"Element ref {ref!r} is not in the latest snapshot (refs change after every action); "
+                "call browser_snapshot() to get fresh refs."
+            )
         return page.locator(ref).first
 
     def act(
@@ -1069,12 +1222,21 @@ class CamoufoxManager:
                         "blocked": True,
                         "block_reason": "Visible browser handoff is unavailable in a headless/SSH environment.",
                     }
-                capture = self._handoff_to_user_locked(
-                    validated_target,
-                    reason="interaction",
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    capture = self._handoff_to_user_locked(
+                        validated_target,
+                        reason="interaction",
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                except HandoffUnavailableError as exc:
+                    return {
+                        "url": validated_target,
+                        "title": "",
+                        "snapshot": "",
+                        "blocked": True,
+                        "block_reason": str(exc),
+                    }
                 return self._resume_browser_after_handoff_locked(
                     capture,
                     handoff_reason="interaction",
@@ -1082,6 +1244,7 @@ class CamoufoxManager:
                 )
             if self._page is None or (callable(getattr(self._page, "is_closed", None)) and self._page.is_closed()):
                 raise RuntimeError("No browser page is open; call browser_open(url) first.")
+            self._allow_private_network = allow_private_network
             page = self._page
             self._last_used = time.monotonic()
 
@@ -1090,22 +1253,29 @@ class CamoufoxManager:
                 if save_path:
                     preflight_download_path(save_path, cwd=cwd, overwrite=overwrite)
                 is_pdfjs_save = action == "click" and self._is_pdfjs_save_button_locked(page, ref)
-                dl_base = cwd if save_path else (default_download_dir or str(self.downloads_dir))
-                if is_pdfjs_save:
-                    cur_pdf_url = str(getattr(page, "url", "") or "")
-                    if cur_pdf_url.startswith(("http://", "https://")):
-                        downloaded_info = self._download_url_impl(
-                            cur_pdf_url,
-                            path=save_path,
-                            cwd=dl_base,
-                            overwrite=overwrite,
-                            max_bytes=max_bytes,
-                            allow_private_network=allow_private_network,
-                            auto_handoff=auto_handoff,
-                            prefer_non_navigating=True,
-                            on_progress=on_progress,
-                            cancel_event=cancel_event,
-                        )
+                dl_base = cwd if save_path else _resolve_default_dl_dir(default_download_dir, self.downloads_dir, cwd)
+                cur_pdf_url = str(getattr(page, "url", "") or "")
+                if is_pdfjs_save and cur_pdf_url.startswith(("http://", "https://")):
+                    downloaded_info = self._download_url_impl(
+                        cur_pdf_url,
+                        path=save_path,
+                        cwd=dl_base,
+                        overwrite=overwrite,
+                        max_bytes=max_bytes,
+                        allow_private_network=allow_private_network,
+                        auto_handoff=auto_handoff,
+                        prefer_non_navigating=True,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                    if downloaded_info.get("blocked"):
+                        return {
+                            "url": downloaded_info.get("url") or cur_pdf_url,
+                            "title": "",
+                            "snapshot": "",
+                            "blocked": True,
+                            "block_reason": str(downloaded_info.get("block_reason") or "Download blocked."),
+                        }
                 else:
                     dl_obj = self._run_navigable_action_locked(page, action=action, ref=ref, key=key)
                     if dl_obj is not None:
@@ -1115,6 +1285,7 @@ class CamoufoxManager:
                             cwd=dl_base,
                             overwrite=overwrite,
                             max_bytes=max_bytes,
+                            allow_private_network=allow_private_network,
                             on_progress=on_progress,
                         )
             elif action == "fill":
@@ -1157,11 +1328,20 @@ class CamoufoxManager:
                 frame_urls=_collect_frame_urls(page),
             )
             if downloaded_info is None and gate.needs_human_handoff and auto_handoff and gui_display_available():
-                capture = self._handoff_to_user_locked(
-                    final_url,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    capture = self._handoff_to_user_locked(
+                        final_url,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                except HandoffUnavailableError as exc:
+                    return {
+                        "url": final_url,
+                        "title": title,
+                        "snapshot": "",
+                        "blocked": True,
+                        "block_reason": str(exc),
+                    }
                 return self._resume_browser_after_handoff_locked(
                     capture,
                     allow_private_network=allow_private_network,
@@ -1234,12 +1414,16 @@ class CamoufoxManager:
         cwd: str = "",
         overwrite: bool = False,
         max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+        allow_private_network: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Persist a Playwright Download object safely to disk with size checks."""
+        """Persist a Playwright Download object safely to disk with SSRF, size, and atomic-commit checks."""
         started = time.monotonic()
         dl_url = str(getattr(download, "url", "") or "")
+        if dl_url.startswith(("http://", "https://")):
+            validate_url(dl_url, allow_private_network=allow_private_network)
         suggested = str(getattr(download, "suggested_filename", "") or "")
+        auto_uniquify = is_directory_save_target(path, cwd=cwd)
         dest = resolve_download_path(
             path,
             cwd=cwd,
@@ -1247,7 +1431,6 @@ class CamoufoxManager:
             suggested_filename=suggested,
             overwrite=overwrite,
         )
-        dest.parent.mkdir(parents=True, exist_ok=True)
         if on_progress is not None:
             on_progress({
                 "kind": "download_progress",
@@ -1265,7 +1448,7 @@ class CamoufoxManager:
         if failure:
             raise RuntimeError(f"Browser download failed: {failure}")
 
-        part_path = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part"
+        part_path = create_temp_part_file(dest.parent)
         try:
             download.save_as(str(part_path))
             size = part_path.stat().st_size if part_path.exists() else 0
@@ -1274,7 +1457,7 @@ class CamoufoxManager:
                 raise ValueError(
                     f"Downloaded file ({size / (1024 * 1024):.1f} MB) exceeds web_search.max_download_mb ({limit_mb:g} MB)."
                 )
-            os.replace(part_path, dest)
+            dest = commit_temp_file(part_path, dest, overwrite=overwrite, auto_uniquify=auto_uniquify)
             part_path = None
         finally:
             if part_path is not None and part_path.exists():
@@ -1374,6 +1557,7 @@ class CamoufoxManager:
         fetcher = http_fetcher if http_fetcher is not None else CurlCffiFetcher()
 
         with self._lock:
+            self._allow_private_network = allow_private_network
             page = self._ensure_page_locked(headless=True)
             cookies_map, ua = self._extract_context_cookies_and_ua_locked(target)
             headers = {"User-Agent": ua} if ua else None
@@ -1426,6 +1610,10 @@ class CamoufoxManager:
                 except Exception as exc:
                     if not captured_dl and "Download is starting" not in str(exc):
                         raise
+                    if not captured_dl and callable(getattr(page, "wait_for_timeout", None)):
+                        deadline = time.monotonic() + 3.0
+                        while not captured_dl and time.monotonic() < deadline:
+                            page.wait_for_timeout(100)
                 if captured_dl:
                     info = self._save_playwright_download(
                         captured_dl[0],
@@ -1433,6 +1621,7 @@ class CamoufoxManager:
                         cwd=cwd,
                         overwrite=overwrite,
                         max_bytes=max_bytes,
+                        allow_private_network=allow_private_network,
                         on_progress=on_progress,
                     )
                     return {**info, "status": 200, "blocked": False, "handoff_used": False}
@@ -1447,12 +1636,17 @@ class CamoufoxManager:
 
                 # Direct binary/non-HTML response (e.g., inline PDF viewer): save body directly to disk.
                 if status < 400 and mime != "text/html" and resp is not None and callable(getattr(resp, "body", None)):
+                    direct_url = validate_url(
+                        str(getattr(resp, "url", "") or target),
+                        allow_private_network=allow_private_network,
+                    )
                     return self._write_playwright_response_to_disk(
                         resp,
-                        url=str(getattr(resp, "url", "") or target),
+                        url=direct_url,
                         status=status,
                         mime=mime,
                         content_disp=content_disp,
+                        headers=resp_headers,
                         path=path,
                         cwd=cwd,
                         overwrite=overwrite,
@@ -1465,6 +1659,8 @@ class CamoufoxManager:
                 if callable(getattr(page, "wait_for_timeout", None)):
                     page.wait_for_timeout(700)
                 final_url, _title, html, md = self._read_page_state_locked(page)
+                if final_url.startswith(("http://", "https://")):
+                    validate_url(final_url, allow_private_network=allow_private_network)
                 gate = inspect_page_gate(
                     status=status,
                     url=final_url,
@@ -1487,12 +1683,26 @@ class CamoufoxManager:
                             "block_reason": gate.reason,
                             "handoff_used": False,
                         }
-                    capture = self._handoff_to_user_locked(
-                        final_url,
-                        reason="verification",
-                        on_progress=on_progress,
-                        cancel_event=cancel_event,
-                    )
+                    try:
+                        capture = self._handoff_to_user_locked(
+                            final_url,
+                            reason="verification",
+                            on_progress=on_progress,
+                            cancel_event=cancel_event,
+                        )
+                    except HandoffUnavailableError as exc:
+                        return {
+                            "url": final_url,
+                            "status": status,
+                            "path": "",
+                            "filename": "",
+                            "content_type": mime,
+                            "bytes_written": 0,
+                            "tier": "camoufox",
+                            "blocked": True,
+                            "block_reason": str(exc),
+                            "handoff_used": False,
+                        }
                     handoff_used = True
                     target = validate_url(capture.url, allow_private_network=allow_private_network)
                     page = self._ensure_page_locked(headless=True)
@@ -1550,26 +1760,55 @@ class CamoufoxManager:
                         **({"handoff_reason": "verification"} if handoff_used else {}),
                     }
 
-                # Final fallback: Playwright's own context.request.get using exact browser stack & cookies.
+                # Final fallback: Playwright's own context.request.get with hop-by-hop redirect SSRF validation.
                 api_req = getattr(self._context, "request", None)
                 if api_req is not None and callable(getattr(api_req, "get", None)):
-                    api_resp = api_req.get(target, timeout=60_000)
+                    hop_url = target
+                    api_resp = None
                     try:
+                        for _ in range(MAX_REDIRECTS + 1):
+                            api_resp = api_req.get(hop_url, timeout=60_000, max_redirects=0)
+                            api_status = int(getattr(api_resp, "status", 200))
+                            api_headers = getattr(api_resp, "headers", None) or {}
+                            if api_status in (301, 302, 303, 307, 308):
+                                loc = api_headers.get("location") or api_headers.get("Location")
+                                if not loc:
+                                    break
+                                if callable(getattr(api_resp, "dispose", None)):
+                                    try:
+                                        api_resp.dispose()
+                                    except Exception:
+                                        pass
+                                api_resp = None
+                                hop_url = validate_url(
+                                    urljoin(hop_url, str(loc)),
+                                    allow_private_network=allow_private_network,
+                                )
+                                continue
+                            break
+                        else:
+                            raise RuntimeError(f"Too many redirects (>{MAX_REDIRECTS}) downloading {target} via Camoufox.")
+                        assert api_resp is not None
                         api_status = int(getattr(api_resp, "status", 200))
                         if api_status >= 400:
-                            raise RuntimeError(f"HTTP {api_status} downloading {target} via Camoufox.")
+                            raise RuntimeError(f"HTTP {api_status} downloading {hop_url} via Camoufox.")
                         api_headers = getattr(api_resp, "headers", None) or {}
                         api_ct = str(api_headers.get("content-type") or api_headers.get("Content-Type") or "")
                         api_mime = api_ct.split(";", 1)[0].strip().lower() or "application/octet-stream"
                         api_cd = str(
                             api_headers.get("content-disposition") or api_headers.get("Content-Disposition") or ""
                         )
+                        final_api_url = validate_url(
+                            str(getattr(api_resp, "url", "") or hop_url),
+                            allow_private_network=allow_private_network,
+                        )
                         return self._write_playwright_response_to_disk(
                             api_resp,
-                            url=str(getattr(api_resp, "url", "") or target),
+                            url=final_api_url,
                             status=api_status,
                             mime=api_mime,
                             content_disp=api_cd,
+                            headers=api_headers,
                             path=path,
                             cwd=cwd,
                             overwrite=overwrite,
@@ -1578,7 +1817,7 @@ class CamoufoxManager:
                             on_progress=on_progress,
                         )
                     finally:
-                        if callable(getattr(api_resp, "dispose", None)):
+                        if api_resp is not None and callable(getattr(api_resp, "dispose", None)):
                             try:
                                 api_resp.dispose()
                             except Exception:
@@ -1619,14 +1858,22 @@ class CamoufoxManager:
         max_bytes: int,
         handoff_used: bool,
         on_progress: Callable[[dict[str, Any]], None] | None,
+        headers: Any = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
+        declared_cl = CurlCffiFetcher._parse_content_length(headers)
+        if max_bytes > 0 and declared_cl is not None and declared_cl > max_bytes:
+            limit_mb = max_bytes / (1024 * 1024)
+            raise ValueError(
+                f"Remote file ({declared_cl / (1024 * 1024):.1f} MB) exceeds web_search.max_download_mb ({limit_mb:g} MB)."
+            )
         raw_bytes = bytes(resp.body())
         if max_bytes > 0 and len(raw_bytes) > max_bytes:
             limit_mb = max_bytes / (1024 * 1024)
             raise ValueError(
                 f"Downloaded file ({len(raw_bytes) / (1024 * 1024):.1f} MB) exceeds web_search.max_download_mb ({limit_mb:g} MB)."
             )
+        auto_uniquify = is_directory_save_target(path, cwd=cwd)
         dest = resolve_download_path(
             path,
             cwd=cwd,
@@ -1635,11 +1882,10 @@ class CamoufoxManager:
             content_type=mime,
             overwrite=overwrite,
         )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        part_path = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part"
+        part_path = create_temp_part_file(dest.parent)
         try:
             part_path.write_bytes(raw_bytes)
-            os.replace(part_path, dest)
+            dest = commit_temp_file(part_path, dest, overwrite=overwrite, auto_uniquify=auto_uniquify)
             part_path = None
         finally:
             if part_path is not None and part_path.exists():

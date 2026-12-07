@@ -50,6 +50,11 @@ class SidecarService:
             if ev is not None:
                 ev.set()
 
+    def cancel_all(self) -> None:
+        with self._cancel_lock:
+            for ev in self._cancel_events.values():
+                ev.set()
+
     def handle(
         self,
         method: str,
@@ -244,21 +249,31 @@ class SidecarService:
         raise ValueError(f"Unknown sidecar method: {method!r}")
 
     def close(self) -> None:
-        self.browser.close()
+        self.cancel_all()
+        self.browser.close(shutdown_actor=True)
 
 
 def _write_frame(write_lock: threading.Lock, payload: dict[str, Any]) -> None:
     line = json.dumps(payload, ensure_ascii=False) + "\n"
     with write_lock:
-        sys.stdout.write(line)
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            pass
+
+
+def _default_profile_dir() -> Path:
+    env_dir = os.environ.get("AZO_WEB_SEARCH_PROFILE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    data_root = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return data_root / "agent-zoo" / "plugin-data" / "azo-plugin-web-search" / "camoufox-profile"
 
 
 def main() -> int:
-    profile_dir = Path(
-        os.environ.get("AZO_WEB_SEARCH_PROFILE_DIR")
-        or (Path.home() / ".agent-zoo" / "plugin-data" / "azo-plugin-web-search" / "camoufox-profile")
-    )
+    profile_dir = _default_profile_dir()
     service = SidecarService(profile_dir=profile_dir)
     write_lock = threading.Lock()
     stop_event = threading.Event()

@@ -25,19 +25,29 @@ class UnsafeURLError(ValueError):
     """Raised when a URL fails scheme or private-network safety validation."""
 
 
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _is_blocked_ip(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    if not ip.is_global or ip.is_multicast:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        for embedded in (ip.ipv4_mapped, ip.sixtofour):
+            if embedded is not None and _is_blocked_ip(str(embedded)):
+                return True
+        if ip.teredo is not None:
+            server, client = ip.teredo
+            if _is_blocked_ip(str(server)) or _is_blocked_ip(str(client)):
+                return True
+        if ip in _NAT64_WELL_KNOWN_NET:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_blocked_ip(str(embedded_v4)):
+                return True
+    return False
 
 
 def validate_url(
@@ -83,7 +93,10 @@ def validate_url(
         return cleaned
 
     if resolve_dns:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError as exc:
+            raise UnsafeURLError(f"Invalid port in URL {cleaned!r}.") from exc
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except socket.gaierror:
@@ -118,7 +131,10 @@ def canonicalize_url(url: str) -> str:
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         return raw
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     netloc = f"{host}:{port}" if port else host

@@ -86,14 +86,22 @@ class CircuitBreaker:
             return cooldown
 
 
-class _DDGSErrorCapture(logging.Handler):
-    """Scoped handler collecting sub-engine error lines emitted by ddgs.ddgs."""
+_DDGS_LOG_LOCK = threading.Lock()
+_DDGS_LOG_ACTIVE = 0
+_DDGS_LOG_SAVED_LEVEL = logging.NOTSET
 
-    def __init__(self) -> None:
+
+class _DDGSErrorCapture(logging.Handler):
+    """Thread-scoped handler collecting sub-engine error lines emitted by ddgs.ddgs."""
+
+    def __init__(self, thread_id: int) -> None:
         super().__init__(level=logging.INFO)
+        self._thread_id = thread_id
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self._thread_id:
+            return
         msg = record.getMessage()
         if "error in engine" in msg.lower() or "ratelimit" in msg.lower() or "timed out" in msg.lower():
             if len(self.messages) < 6 and msg not in self.messages:
@@ -117,13 +125,18 @@ class DDGSBackend:
     ) -> list[SearchHit]:
         from ddgs import DDGS
 
+        global _DDGS_LOG_ACTIVE, _DDGS_LOG_SAVED_LEVEL
+
         timelimit = _DDGS_TIME_RANGE.get(time_range)
         ddgs_logger = logging.getLogger("ddgs")
-        capture = _DDGSErrorCapture()
-        prev_level = ddgs_logger.level
-        ddgs_logger.addHandler(capture)
-        if prev_level == logging.NOTSET or prev_level > logging.INFO:
-            ddgs_logger.setLevel(logging.INFO)
+        capture = _DDGSErrorCapture(threading.get_ident())
+        with _DDGS_LOG_LOCK:
+            if _DDGS_LOG_ACTIVE == 0:
+                _DDGS_LOG_SAVED_LEVEL = ddgs_logger.level
+                if _DDGS_LOG_SAVED_LEVEL == logging.NOTSET or _DDGS_LOG_SAVED_LEVEL > logging.INFO:
+                    ddgs_logger.setLevel(logging.INFO)
+            _DDGS_LOG_ACTIVE += 1
+            ddgs_logger.addHandler(capture)
 
         def _query(backend: str) -> list[dict[str, Any]]:
             try:
@@ -147,8 +160,11 @@ class DDGSBackend:
                     if warnings is not None:
                         warnings.append(f"ddgs retry failed: {exc}")
         finally:
-            ddgs_logger.removeHandler(capture)
-            ddgs_logger.setLevel(prev_level)
+            with _DDGS_LOG_LOCK:
+                ddgs_logger.removeHandler(capture)
+                _DDGS_LOG_ACTIVE = max(0, _DDGS_LOG_ACTIVE - 1)
+                if _DDGS_LOG_ACTIVE == 0:
+                    ddgs_logger.setLevel(_DDGS_LOG_SAVED_LEVEL)
 
         if not raw and warnings is not None and capture.messages:
             warnings.append("Upstream search engines reported errors/throttling: " + "; ".join(capture.messages[:3]))
@@ -218,9 +234,14 @@ class SearXNGBackend:
             data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         except ValueError as exc:
             raise RuntimeError("SearXNG returned invalid JSON (is 'json' enabled in settings.yml formats?)") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError("SearXNG returned unexpected JSON payload (expected an object).")
 
         hits: list[SearchHit] = []
-        for item in (data.get("results") or [])[:max_results]:
+        raw_results = data.get("results")
+        if not isinstance(raw_results, list):
+            return hits
+        for item in raw_results:
             if not isinstance(item, dict):
                 continue
             url = str(item.get("url") or "").strip()
@@ -237,6 +258,8 @@ class SearXNGBackend:
                     published=str(item.get("publishedDate") or "").strip(),
                 )
             )
+            if len(hits) >= max_results:
+                break
         return hits
 
 

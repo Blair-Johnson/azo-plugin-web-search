@@ -12,9 +12,43 @@ Fetches the Camoufox browser binary and pinned fpgen model cleanly during
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+
+
+def _warn_missing_linux_libs() -> None:
+    """On Linux, check camoufox-bin with ldd and warn clearly if OS shared libraries are missing."""
+    if not sys.platform.startswith("linux"):
+        return
+    ldd = shutil.which("ldd")
+    if not ldd:
+        return
+    try:
+        from camoufox.pkgman import launch_path
+
+        binary = Path(launch_path())
+    except Exception:
+        return
+    if not binary.is_file():
+        return
+    try:
+        proc = subprocess.run([ldd, str(binary)], capture_output=True, text=True, check=False, timeout=15)
+    except Exception:
+        return
+    missing = [
+        ln.strip().split()[0]
+        for ln in (proc.stdout or "").splitlines()
+        if "=> not found" in ln and ln.strip()
+    ]
+    if missing:
+        pw_bin = Path(sys.executable).parent / "playwright"
+        print(
+            f"WARNING: Camoufox ({binary}) is missing Linux shared libraries: {', '.join(sorted(set(missing)))}\n"
+            f"         Install them with: sudo {pw_bin} install-deps firefox",
+            file=sys.stderr,
+        )
 
 
 def _is_camoufox_installed() -> bool:
@@ -82,19 +116,24 @@ def main() -> int:
     ensure_fpgen_model()
     if _is_camoufox_installed():
         print("Camoufox browser binary is already installed.")
+        _warn_missing_linux_libs()
         return 0
 
-    # Try upstream `camoufox fetch` first when GITHUB_TOKEN is available so we
-    # also get release SHA256 metadata from the GitHub API.
-    if os.environ.get("GITHUB_TOKEN"):
-        proc = subprocess.run([sys.executable, "-m", "camoufox", "fetch"], check=False)
-        if proc.returncode == 0 and _is_camoufox_installed():
-            return 0
-        print("Upstream `camoufox fetch` failed; falling back to direct pinned release download...")
+    # Try upstream `camoufox fetch` first so GitHub Release SHA256 verification runs
+    # whenever api.github.com is within rate limits (or GITHUB_TOKEN is set).
+    proc = subprocess.run([sys.executable, "-m", "camoufox", "fetch"], check=False)
+    if proc.returncode == 0 and _is_camoufox_installed():
+        _warn_missing_linux_libs()
+        return 0
+    print(
+        "Upstream `camoufox fetch` failed (e.g. api.github.com rate limit); "
+        "falling back to direct pinned release download (without GitHub API SHA256 metadata)..."
+    )
 
     _install_pinned_direct()
     if not _is_camoufox_installed():
         raise RuntimeError("Camoufox installation finished but browser binary was not found.")
+    _warn_missing_linux_libs()
     return 0
 
 

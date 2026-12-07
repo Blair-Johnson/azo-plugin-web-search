@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, field
 import ipaddress
@@ -189,15 +190,16 @@ def _load_config_box(state_root: str | Path | None = None) -> PluginConfigBox:
 
 def _current_settings(box: PluginConfigBox, runtime_config: Mapping[str, Any] | None = None) -> dict[str, Any]:
     merged = dict(DEFAULT_SETTINGS)
-    if box.load_error is None:
-        sec = box.data.get(PLUGIN_NAME)
-        if isinstance(sec, Mapping):
-            merged.update(sec)
+    # Apply static runtime_config defaults first so live /config edits persisted in box.data win.
     if isinstance(runtime_config, Mapping):
         cfg_sec = runtime_config.get(PLUGIN_NAME)
         if isinstance(cfg_sec, Mapping):
             merged.update(cfg_sec)
-    return merged
+    if box.load_error is None:
+        sec = box.data.get(PLUGIN_NAME)
+        if isinstance(sec, Mapping):
+            merged.update(sec)
+    return _validate_config_doc({PLUGIN_NAME: merged})[PLUGIN_NAME]
 
 
 def _is_local_host(hostname: str) -> bool:
@@ -1019,7 +1021,7 @@ class _BaseWebTool(Tool):
         buffer_id = ""
         is_download = bool(
             inflight_dl is not None
-            or (tc.name == "web_fetch_local" and str(args.get("save_path") or "").strip())
+            or (tc.name in ("web_fetch_local", "browser_act") and str(args.get("save_path") or "").strip())
         )
         if is_download:
             bm = getattr(state, "buffer_manager", None)
@@ -1143,7 +1145,7 @@ class WebFetchTool(_BaseWebTool):
         if not target:
             return "ERROR: url must not be empty."
         dest_arg = str(save_path or "").strip()
-        cwd = str(getattr(state, "cwd", "") or os.getcwd()) if dest_arg else ""
+        cwd = str(getattr(state, "cwd", "") or "") if dest_arg else ""
         settings = self._settings()
         if dest_arg:
             timeout = DEFAULT_DOWNLOAD_TIMEOUT
@@ -1259,6 +1261,7 @@ class BrowserActTool(_BaseWebTool):
         key: str = "",
         pixels: int = 600,
         url: str = "",
+        wait_ms: int = 1000,
         save_path: str = "",
         overwrite: bool = False,
     ) -> Generator[IoRequest | IoCall, Any, str]:
@@ -1271,7 +1274,8 @@ class BrowserActTool(_BaseWebTool):
             key: Key name for press action (e.g. 'Enter', 'Tab', 'Escape').
             pixels: Vertical scroll delta in pixels (positive scrolls down, negative scrolls up).
             url: Target URL for goto or handoff action.
-            save_path: Optional file path or directory when click/press triggers a browser file download.
+            wait_ms: Milliseconds to wait for the wait action (100-15000, default 1000).
+            save_path: Optional file path or directory when click/press/goto triggers a browser file download.
             overwrite: Set true to overwrite an existing file at an explicit save_path (default false).
         """
         act = str(action or "").strip().lower()
@@ -1279,8 +1283,12 @@ class BrowserActTool(_BaseWebTool):
         if act not in allowed:
             return f"ERROR: action must be one of: {', '.join(allowed)}."
         settings = self._settings()
-        timeout = DEFAULT_HANDOFF_TIMEOUT + 60.0 if settings.get("auto_handoff", True) else 90.0
-        cwd = str(getattr(state, "cwd", "") or os.getcwd())
+        dest_arg = str(save_path or "").strip()
+        if dest_arg:
+            timeout = DEFAULT_DOWNLOAD_TIMEOUT
+        else:
+            timeout = DEFAULT_HANDOFF_TIMEOUT + 60.0 if settings.get("auto_handoff", True) else 90.0
+        cwd = str(getattr(state, "cwd", "") or "")
         payload = yield IoCall(
             BrowserActRequest(
                 action=act,
@@ -1289,7 +1297,8 @@ class BrowserActTool(_BaseWebTool):
                 key=str(key or "").strip(),
                 pixels=int(pixels),
                 url=str(url or "").strip(),
-                save_path=str(save_path or "").strip(),
+                wait_ms=max(100, min(15_000, int(wait_ms))),
+                save_path=dest_arg,
                 cwd=cwd,
                 overwrite=bool(overwrite),
                 config=settings,
@@ -1299,7 +1308,7 @@ class BrowserActTool(_BaseWebTool):
         )
         return self._deliver_sync_payload(
             state,
-            args={"action": act, "ref": ref, "url": url},
+            args={"action": act, "ref": ref, "url": url, "save_path": dest_arg},
             payload=payload,
             inline_max_chars=int(settings.get("inline_max_chars", DEFAULT_INLINE_MAX_CHARS)),
         )
@@ -1441,7 +1450,19 @@ class WebSearchCompletionHandler:
                     else "Browser interaction complete; resuming headless."
                 )
                 emit(EmitNotice(done_msg, level="info"))
-                emit(SetStatus(active=False))
+                if not rt.active_handoff_ops and not rt.active_download_ops:
+                    emit(SetStatus(active=False))
+            elif kind == "handoff_failed":
+                domain = str(payload.get("domain") or payload.get("url") or "website")
+                rt.active_handoff_ops.discard(op_id)
+                emit(
+                    EmitNotice(
+                        f"Could not open visible browser window for {domain}.",
+                        level="warning",
+                    )
+                )
+                if not rt.active_handoff_ops and not rt.active_download_ops:
+                    emit(SetStatus(active=False))
             elif kind == "download_progress":
                 rec = {
                     "status": "downloading",
@@ -1483,15 +1504,20 @@ class WebSearchCompletionHandler:
         if progress_buf_id:
             if isinstance(event, IoCompleted):
                 done_payload = event.value if isinstance(event.value, Mapping) else {}
+                dl_payload = (
+                    done_payload.get("download")
+                    if isinstance(done_payload.get("download"), Mapping)
+                    else done_payload
+                )
                 _update_progress_buffer(
                     state,
                     progress_buf_id,
                     {
                         "status": "failed" if done_payload.get("blocked") else "completed",
-                        "url": str(done_payload.get("url") or (meta.get("args") or {}).get("url") or ""),
-                        "path": str(done_payload.get("path") or (meta.get("args") or {}).get("save_path") or ""),
-                        "content_type": str(done_payload.get("content_type") or ""),
-                        "bytes_downloaded": int(done_payload.get("bytes_written") or 0),
+                        "url": str(dl_payload.get("url") or done_payload.get("url") or (meta.get("args") or {}).get("url") or ""),
+                        "path": str(dl_payload.get("path") or (meta.get("args") or {}).get("save_path") or ""),
+                        "content_type": str(dl_payload.get("content_type") or ""),
+                        "bytes_downloaded": int(dl_payload.get("bytes_written") or 0),
                         "error": str(done_payload.get("block_reason") or "") if done_payload.get("blocked") else "",
                     },
                 )
@@ -1524,10 +1550,12 @@ class WebSearchCompletionHandler:
                 payload=payload,
                 inline_max_chars=int(meta.get("inline_max_chars", DEFAULT_INLINE_MAX_CHARS)),
             )
-            if attachments:
+            if attachments and inv_id:
                 links = _store_web_attachments(state, attachments)
                 if links:
                     rt.pending_interrupt_attachments.append((inv_id, links))
+                    if len(rt.pending_interrupt_attachments) > 16:
+                        del rt.pending_interrupt_attachments[:-16]
             self._queue_interrupt(state, _format_interrupt_message(meta, text), emit)
             return
 
@@ -1570,42 +1598,69 @@ class SidecarClient:
             storage = PluginStorage(REPO_PLUGIN_NAME, config_filename=CONFIG_FILENAME)
             self.profile_dir = storage.data_dir / "camoufox-profile"
         self._lock = threading.RLock()
+        self._start_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
-        self._reader_thread: threading.Thread | None = None
         self._pending: dict[str, queue.Queue[dict[str, Any]]] = {}
         self._seq = 0
         self._closed = False
 
-    def _resolve_python(self) -> str:
+    def _resolve_python(self) -> tuple[str, Path | None]:
         if self._explicit_python:
-            return self._explicit_python
+            return self._explicit_python, None
         env_override = os.environ.get("AZO_WEB_SEARCH_PYTHON", "").strip()
         if env_override:
-            return env_override
-        local_py = self.root / ".pixi/envs/default/bin/python"
+            return env_override, None
+        plugin_env = self.root / ".pixi" / "envs" / "default"
+        local_py = plugin_env / "bin" / "python"
         if local_py.is_file() and os.access(local_py, os.X_OK):
-            return str(local_py)
-        return sys.executable
+            return str(local_py), plugin_env
+        if not (self.root / "src" / "azo_web_search").is_dir():
+            raise RuntimeError(
+                f"Web search plugin workspace not found at {self.root}. "
+                "Reinstall with `azo-plugin install <path>` (linked mode, not --copy)."
+            )
+        return sys.executable, None
 
-    def _ensure_started(self) -> None:
+    def _ensure_started(self) -> subprocess.Popen[bytes]:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Web search sidecar is closed.")
             if self._proc is not None and self._proc.poll() is None:
-                return
-            self._start_locked()
+                return self._proc
+        with self._start_lock:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Web search sidecar is closed.")
+                if self._proc is not None and self._proc.poll() is None:
+                    return self._proc
+            return self._start_process()
 
-    def _start_locked(self) -> None:
-        py = self._resolve_python()
+    def _start_process(self) -> subprocess.Popen[bytes]:
+        py, plugin_env = self._resolve_python()
         env = dict(os.environ)
-        src_dir = str(self.root / "src")
-        existing_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+        # Keep host Python/Pixi interpreter paths and shared-lib overrides out of the sidecar env.
+        for host_var in (
+            "PYTHONHOME",
+            "VIRTUAL_ENV",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+        ):
+            env.pop(host_var, None)
+        for key in [k for k in env if k.startswith("PIXI_")]:
+            env.pop(key, None)
+        if plugin_env is not None:
+            env["CONDA_PREFIX"] = str(plugin_env)
+            env_bin = str(plugin_env / "bin")
+            existing_path = env.get("PATH", "")
+            env["PATH"] = f"{env_bin}{os.pathsep}{existing_path}" if existing_path else env_bin
+        env["PYTHONPATH"] = str(self.root / "src")
         env["AZO_WEB_SEARCH_PROFILE_DIR"] = str(self.profile_dir)
         env["PYTHONUNBUFFERED"] = "1"
 
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [py, "-m", "azo_web_search.worker"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1615,28 +1670,63 @@ class SidecarClient:
             bufsize=0,
         )
         ready_queue: queue.Queue[dict[str, Any]] = queue.Queue()
-        self._pending["__ready__"] = ready_queue
-        self._reader_thread = threading.Thread(
+        stderr_tail: deque[str] = deque(maxlen=64)
+        stderr_thread = threading.Thread(
+            target=self._stderr_drain_loop,
+            args=(proc, stderr_tail),
+            name="azo-web-search-stderr",
+            daemon=True,
+        )
+        stderr_thread.start()
+        reader_thread = threading.Thread(
             target=self._reader_loop,
-            args=(self._proc,),
+            args=(proc, ready_queue, stderr_tail, stderr_thread),
             name="azo-web-search-reader",
             daemon=True,
         )
-        self._reader_thread.start()
+        reader_thread.start()
+
+        # Wait for ready WITHOUT holding self._lock so immediate crash diagnostics never deadlock.
         try:
             msg = ready_queue.get(timeout=STARTUP_TIMEOUT)
         except queue.Empty:
-            self._terminate_locked()
+            self._terminate_proc(proc)
             raise RuntimeError("Web search sidecar timed out during startup.") from None
-        finally:
-            self._pending.pop("__ready__", None)
         if not msg.get("ok"):
             err = msg.get("error") or "Web search sidecar failed to start."
-            self._terminate_locked()
+            self._terminate_proc(proc)
             raise RuntimeError(str(err))
 
-    def _reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            if self._closed:
+                self._terminate_proc(proc)
+                raise RuntimeError("Web search sidecar is closed.")
+            self._proc = proc
+        return proc
+
+    @staticmethod
+    def _stderr_drain_loop(proc: subprocess.Popen[bytes], stderr_tail: deque[str]) -> None:
+        """Continuously drain sidecar stderr so noisy GTK/Mesa/Firefox logs on Linux never fill the pipe buffer."""
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            for raw_line in stream:
+                text = raw_line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    stderr_tail.append(text[:500])
+        except Exception:
+            pass
+
+    def _reader_loop(
+        self,
+        proc: subprocess.Popen[bytes],
+        ready_queue: queue.Queue[dict[str, Any]],
+        stderr_tail: deque[str],
+        stderr_thread: threading.Thread,
+    ) -> None:
         assert proc.stdout is not None
+        ready_delivered = False
         try:
             for raw_line in proc.stdout:
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1650,32 +1740,32 @@ class SidecarClient:
                 if not isinstance(msg, dict):
                     continue
                 if msg.get("type") == "ready":
-                    q = self._pending.get("__ready__")
-                    if q is not None:
-                        q.put({"ok": True, **msg})
+                    ready_delivered = True
+                    ready_queue.put({"ok": True, **msg})
                     continue
                 req_id = str(msg.get("id") or "")
                 with self._lock:
-                    q = self._pending.get(req_id)
+                    q = self._pending.get(req_id) if self._proc is proc else None
                 if q is not None:
                     q.put(msg)
         finally:
-            err_tail = ""
-            if proc.stderr is not None:
-                try:
-                    err_tail = proc.stderr.read(4096).decode("utf-8", errors="replace").strip()
-                except Exception:
-                    pass
+            if stderr_thread.is_alive():
+                stderr_thread.join(timeout=0.3)
+            err_tail = "\n".join(list(stderr_tail)[-12:]).strip()
             failure = {
                 "type": "result",
                 "ok": False,
                 "error": f"Web search sidecar exited unexpectedly.{(' ' + err_tail) if err_tail else ''}",
             }
+            if not ready_delivered:
+                ready_queue.put(failure)
             with self._lock:
-                for q in list(self._pending.values()):
-                    q.put(failure)
+                if self._proc is proc:
+                    self._proc = None
+                    for q in list(self._pending.values()):
+                        q.put(failure)
 
-    def call(
+    def rpc(
         self,
         method: str,
         params: dict[str, Any],
@@ -1684,13 +1774,14 @@ class SidecarClient:
         is_cancelled: Callable[[], bool] | None = None,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
-        self._ensure_started()
+        proc = self._ensure_started()
         with self._lock:
+            if self._proc is not proc:
+                proc = self._ensure_started()
             self._seq += 1
             req_id = f"req_{self._seq}"
             resp_q: queue.Queue[dict[str, Any]] = queue.Queue()
             self._pending[req_id] = resp_q
-            proc = self._proc
 
         assert proc is not None and proc.stdin is not None
         frame = json.dumps({"id": req_id, "method": method, "params": params}, ensure_ascii=False) + "\n"
@@ -1736,19 +1827,21 @@ class SidecarClient:
         except OSError:
             pass
 
-    def _terminate_locked(self) -> None:
-        proc = self._proc
-        self._proc = None
+    def _terminate_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
         if proc is None:
             return
         try:
             if proc.stdin is not None:
-                try:
-                    proc.stdin.write(b'{"id":"__shutdown__","method":"__shutdown__","params":{}}\n')
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                except OSError:
-                    pass
+                with self._write_lock:
+                    try:
+                        proc.stdin.write(b'{"id":"__shutdown__","method":"__shutdown__","params":{}}\n')
+                        proc.stdin.flush()
+                    except OSError:
+                        pass
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
             proc.wait(timeout=SHUTDOWN_TIMEOUT)
         except subprocess.TimeoutExpired:
             try:
@@ -1762,13 +1855,26 @@ class SidecarClient:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except OSError:
                     proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
         except OSError:
             pass
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            self._terminate_locked()
+            proc = self._proc
+            self._proc = None
+        self._terminate_proc(proc)
 
 
 class WebSearchDriver(ThreadPoolDriver):
@@ -1800,7 +1906,7 @@ class WebSearchDriver(ThreadPoolDriver):
             return self.is_fenced(op_id)
 
         if isinstance(req, WebSearchRequest):
-            return self._client.call(
+            return self._client.rpc(
                 "web_search",
                 {
                     "query": req.query,
@@ -1820,13 +1926,14 @@ class WebSearchDriver(ThreadPoolDriver):
                 if req.save_path
                 else (DEFAULT_HANDOFF_TIMEOUT + 45.0 if handoff else 60.0)
             )
-            return self._client.call(
+            effective_cwd = (req.cwd or os.getcwd()) if req.save_path else ""
+            return self._client.rpc(
                 "web_fetch",
                 {
                     "url": req.url,
                     "render": req.render,
                     "save_path": req.save_path,
-                    "cwd": req.cwd,
+                    "cwd": effective_cwd,
                     "overwrite": req.overwrite,
                     "config": req.config,
                 },
@@ -1836,7 +1943,7 @@ class WebSearchDriver(ThreadPoolDriver):
             )
         if isinstance(req, BrowserOpenRequest):
             handoff = bool(req.config.get("auto_handoff", True))
-            return self._client.call(
+            return self._client.rpc(
                 "browser_open",
                 {"url": req.url, "wait_until": req.wait_until, "config": req.config},
                 on_progress=_on_progress,
@@ -1844,7 +1951,7 @@ class WebSearchDriver(ThreadPoolDriver):
                 timeout=DEFAULT_HANDOFF_TIMEOUT + 60.0 if handoff else 90.0,
             )
         if isinstance(req, BrowserSnapshotRequest):
-            return self._client.call(
+            return self._client.rpc(
                 "browser_snapshot",
                 {"mode": req.mode, "config": req.config},
                 on_progress=_on_progress,
@@ -1853,7 +1960,12 @@ class WebSearchDriver(ThreadPoolDriver):
             )
         if isinstance(req, BrowserActRequest):
             handoff = bool(req.config.get("auto_handoff", True))
-            return self._client.call(
+            timeout = (
+                DEFAULT_DOWNLOAD_TIMEOUT
+                if req.save_path
+                else (DEFAULT_HANDOFF_TIMEOUT + 60.0 if handoff else 90.0)
+            )
+            return self._client.rpc(
                 "browser_act",
                 {
                     "action": req.action,
@@ -1864,16 +1976,16 @@ class WebSearchDriver(ThreadPoolDriver):
                     "url": req.url,
                     "wait_ms": req.wait_ms,
                     "save_path": req.save_path,
-                    "cwd": req.cwd,
+                    "cwd": req.cwd or os.getcwd(),
                     "overwrite": req.overwrite,
                     "config": req.config,
                 },
                 on_progress=_on_progress,
                 is_cancelled=_is_cancelled,
-                timeout=DEFAULT_HANDOFF_TIMEOUT + 60.0 if handoff else 90.0,
+                timeout=timeout,
             )
         if isinstance(req, BrowserCloseRequest):
-            return self._client.call(
+            return self._client.rpc(
                 "browser_close",
                 {"config": req.config},
                 on_progress=_on_progress,

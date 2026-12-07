@@ -10,6 +10,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 from typing import Any
@@ -99,14 +100,30 @@ _CD_FILENAME_QUOTED_RE = re.compile(r'filename\s*=\s*"([^"\r\n]+)"', re.IGNORECA
 _CD_FILENAME_PLAIN_RE = re.compile(r"filename\s*=\s*([^;\r\n\"']+)", re.IGNORECASE)
 
 
+def _truncate_utf8(name: str, max_bytes: int = 200) -> str:
+    encoded = name.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return name
+    stem, suffix = _split_stem_and_suffix(name)
+    suf_bytes = suffix.encode("utf-8")
+    if len(suf_bytes) < max_bytes:
+        budget = max_bytes - len(suf_bytes)
+        trimmed_stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip("._- ")
+        if trimmed_stem:
+            return f"{trimmed_stem}{suffix}"
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _sanitize_filename(raw: str) -> str:
     cleaned = unquote(str(raw or "")).strip().strip('"').strip("'")
     cleaned = cleaned.replace("\\", "/")
     base = cleaned.rsplit("/", 1)[-1].strip()
     base = re.sub(r"[\x00-\x1f]", "", base)
+    # Strip leading dots so untrusted servers cannot drop hidden dotfiles (e.g. .bashrc, .env).
+    base = base.lstrip(".").strip()
     if not base or base in {".", ".."}:
         return ""
-    return base[:200]
+    return _truncate_utf8(base, 200)
 
 
 def parse_content_disposition_filename(header: str) -> str:
@@ -143,15 +160,66 @@ def _split_stem_and_suffix(name: str) -> tuple[str, str]:
 
 
 def _uniquify_path(dest: Path) -> Path:
-    if not dest.exists():
+    if not os.path.lexists(dest):
         return dest
     stem, suffix = _split_stem_and_suffix(dest.name)
     parent = dest.parent
     for idx in range(1, 10_000):
         candidate = parent / f"{stem}_{idx}{suffix}"
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
     raise FileExistsError(f"Could not find a free filename next to {dest}.")
+
+
+def is_directory_save_target(path: str, *, cwd: str = "") -> bool:
+    raw = str(path or "").strip()
+    if not raw:
+        return True
+    if raw.endswith("/") or (os.sep != "/" and raw.endswith(os.sep)):
+        return True
+    base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
+    expanded = Path(raw).expanduser()
+    resolved = expanded if expanded.is_absolute() else (base_dir / expanded)
+    return resolved.exists() and resolved.is_dir()
+
+
+def create_temp_part_file(dest_dir: Path) -> Path:
+    """Create an unpredictable, O_EXCL 0o600 sibling .part file safely."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest_dir), prefix=".azo-", suffix=".part")
+    os.close(fd)
+    return Path(tmp_name)
+
+
+def commit_temp_file(part_path: Path, dest: Path, *, overwrite: bool, auto_uniquify: bool) -> Path:
+    """Move a finished .part file to dest atomically without TOCTOU overwrite when overwrite=False."""
+    if overwrite:
+        os.replace(part_path, dest)
+        return dest
+
+    candidate = dest
+    for _ in range(10_000):
+        try:
+            os.link(part_path, candidate)
+            os.unlink(part_path)
+            return candidate
+        except FileExistsError:
+            if not auto_uniquify:
+                raise FileExistsError(
+                    f"Destination already exists: {candidate} (pass overwrite=true to replace it)."
+                ) from None
+            candidate = _uniquify_path(dest)
+        except OSError:
+            # Filesystems without hardlink support (e.g. FAT/FUSE): re-check lexists before replace.
+            if os.path.lexists(candidate):
+                if not auto_uniquify:
+                    raise FileExistsError(
+                        f"Destination already exists: {candidate} (pass overwrite=true to replace it)."
+                    ) from None
+                candidate = _uniquify_path(dest)
+            os.replace(part_path, candidate)
+            return candidate
+    raise FileExistsError(f"Could not allocate a unique filename next to {dest}.")
 
 
 def resolve_download_path(
@@ -187,7 +255,7 @@ def resolve_download_path(
         dest = resolved / derived
         return dest if overwrite else _uniquify_path(dest)
 
-    if resolved.exists() and not overwrite:
+    if os.path.lexists(resolved) and not overwrite:
         raise FileExistsError(f"Destination already exists: {resolved} (pass overwrite=true to replace it).")
     return resolved
 
@@ -202,7 +270,7 @@ def preflight_download_path(path: str, *, cwd: str = "", overwrite: bool = False
     base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
     expanded = Path(raw).expanduser()
     resolved = expanded if expanded.is_absolute() else (base_dir / expanded)
-    if resolved.exists() and not resolved.is_dir():
+    if os.path.lexists(resolved) and not resolved.is_dir():
         raise FileExistsError(f"Destination already exists: {resolved} (pass overwrite=true to replace it).")
 
 
@@ -479,13 +547,14 @@ class CurlCffiFetcher:
             http_client = session
             close_client = False
 
+        resp: Any = None
         try:
-            resp = None
             for _ in range(MAX_REDIRECTS + 1):
                 resp = http_client.get(
                     current,
                     timeout=self.timeout,
                     allow_redirects=False,
+                    stream=True,
                     headers={
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                         "Accept-Language": "en-US,en;q=0.9",
@@ -496,24 +565,30 @@ class CurlCffiFetcher:
                     location = resp.headers.get("location") or resp.headers.get("Location")
                     if not location:
                         break
+                    if hasattr(resp, "close"):
+                        resp.close()
+                    resp = None
                     current = validate_url(
                         urljoin(current, location),
                         allow_private_network=allow_private_network,
                     )
                     continue
                 break
+            else:
+                raise RuntimeError(f"Too many redirects (>{MAX_REDIRECTS}) fetching {url}")
 
             assert resp is not None
-            content_type = str(resp.headers.get("content-type") or resp.headers.get("Content-Type") or "").lower()
+            resp_headers = getattr(resp, "headers", None) or {}
+            content_type = str(resp_headers.get("content-type") or resp_headers.get("Content-Type") or "").lower()
             status = int(resp.status_code)
+            declared_len = self._parse_content_length(resp_headers)
 
             binary_mime = _is_binary_attachment_mime(content_type, current)
             if binary_mime is not None:
-                full_bytes = resp.content
                 filename = _filename_from_url(current, binary_mime)
-                if len(full_bytes) > MAX_BINARY_ATTACHMENT_BYTES:
-                    size_mib = len(full_bytes) / (1024 * 1024)
-                    limit_mib = MAX_BINARY_ATTACHMENT_BYTES // (1024 * 1024)
+                limit_mib = MAX_BINARY_ATTACHMENT_BYTES // (1024 * 1024)
+                if declared_len is not None and declared_len > MAX_BINARY_ATTACHMENT_BYTES:
+                    size_mib = declared_len / (1024 * 1024)
                     return HttpFetchResult(
                         url=current,
                         status=status,
@@ -521,6 +596,25 @@ class CurlCffiFetcher:
                         title=filename,
                         content=(
                             f"File is {size_mib:.1f} MiB ({binary_mime}), which exceeds the {limit_mib} MiB "
+                            "inline attachment limit. Pass save_path to save it to disk instead."
+                        ),
+                        gate=GateInspection(),
+                        attachments=[],
+                    )
+                full_bytes, exceeded = self._read_bounded_bytes(resp, MAX_BINARY_ATTACHMENT_BYTES)
+                if exceeded:
+                    size_hint = (
+                        f"{declared_len / (1024 * 1024):.1f} MiB"
+                        if declared_len is not None
+                        else f">{limit_mib} MiB"
+                    )
+                    return HttpFetchResult(
+                        url=current,
+                        status=status,
+                        content_type=binary_mime,
+                        title=filename,
+                        content=(
+                            f"File is {size_hint} ({binary_mime}), which exceeds the {limit_mib} MiB "
                             "inline attachment limit. Pass save_path to save it to disk instead."
                         ),
                         gate=GateInspection(),
@@ -542,7 +636,7 @@ class CurlCffiFetcher:
                     attachments=[attachment],
                 )
 
-            raw_bytes = resp.content[:MAX_RESPONSE_BYTES]
+            raw_bytes, _ = self._read_bounded_bytes(resp, MAX_RESPONSE_BYTES)
             text_body = raw_bytes.decode("utf-8", errors="replace")
             if _is_raw_text_response(content_type, current):
                 return HttpFetchResult(
@@ -572,6 +666,11 @@ class CurlCffiFetcher:
                 gate=gate,
             )
         finally:
+            if resp is not None and hasattr(resp, "close"):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             if close_client and hasattr(http_client, "close"):
                 http_client.close()
 
@@ -609,6 +708,8 @@ class CurlCffiFetcher:
         if headers:
             req_headers.update(headers)
 
+        initial_origin = self._url_origin(current)
+        send_cookies = dict(cookies) if cookies else None
         part_path: Path | None = None
         resp: Any = None
         started = time.monotonic()
@@ -622,22 +723,33 @@ class CurlCffiFetcher:
                     "headers": req_headers,
                     "stream": True,
                 }
-                if cookies:
-                    get_kwargs["cookies"] = cookies
+                # Never forward authenticated origin cookies across cross-origin redirects.
+                if send_cookies and self._url_origin(current) == initial_origin:
+                    get_kwargs["cookies"] = send_cookies
                 resp = http_client.get(current, **get_kwargs)
                 status = int(resp.status_code)
                 if status in (301, 302, 303, 307, 308):
                     location = resp.headers.get("location") or resp.headers.get("Location")
-                    if hasattr(resp, "close"):
-                        resp.close()
                     if not location:
                         break
+                    if hasattr(resp, "close"):
+                        resp.close()
+                    resp = None
                     current = validate_url(
                         urljoin(current, location),
                         allow_private_network=allow_private_network,
                     )
+                    if send_cookies and self._url_origin(current) != initial_origin:
+                        send_cookies = None
+                        if hasattr(http_client, "cookies") and hasattr(http_client.cookies, "clear"):
+                            try:
+                                http_client.cookies.clear()
+                            except Exception:
+                                pass
                     continue
                 break
+            else:
+                raise RuntimeError(f"Too many redirects (>{MAX_REDIRECTS}) downloading {url}")
 
             assert resp is not None
             status = int(resp.status_code)
@@ -716,6 +828,7 @@ class CurlCffiFetcher:
                         gate=gate,
                     )
 
+            auto_uniquify = is_directory_save_target(path, cwd=cwd)
             dest = resolve_download_path(
                 path,
                 cwd=cwd,
@@ -724,8 +837,7 @@ class CurlCffiFetcher:
                 content_type=mime,
                 overwrite=overwrite,
             )
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            part_path = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part"
+            part_path = create_temp_part_file(dest.parent)
 
             bytes_written = 0
             last_progress_at = 0.0
@@ -785,7 +897,7 @@ class CurlCffiFetcher:
                     fh.write(chunk)
                     _emit_progress()
 
-            os.replace(part_path, dest)
+            dest = commit_temp_file(part_path, dest, overwrite=overwrite, auto_uniquify=auto_uniquify)
             part_path = None
             elapsed = max(0.0, time.monotonic() - started)
             _emit_progress(force=True)
@@ -814,6 +926,45 @@ class CurlCffiFetcher:
                     pass
             if close_client and hasattr(http_client, "close"):
                 http_client.close()
+
+    @staticmethod
+    def _url_origin(raw_url: str) -> tuple[str, str, int]:
+        parsed = urlparse(raw_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            port = 443 if scheme == "https" else 80
+        return scheme, host, port
+
+    @staticmethod
+    def _parse_content_length(headers: Any) -> int | None:
+        if not headers:
+            return None
+        raw = headers.get("content-length") or headers.get("Content-Length")
+        if raw is None:
+            return None
+        try:
+            val = int(str(raw).strip())
+            return val if val >= 0 else None
+        except ValueError:
+            return None
+
+    @classmethod
+    def _read_bounded_bytes(cls, resp: Any, limit: int) -> tuple[bytes, bool]:
+        """Read at most ``limit`` bytes from ``resp``, returning ``(data, exceeded)``."""
+        buf = bytearray()
+        for chunk in cls._iter_response_chunks(resp):
+            if not chunk:
+                continue
+            remaining = (limit + 1) - len(buf)
+            if remaining <= 0:
+                return bytes(buf[:limit]), True
+            buf.extend(chunk[:remaining])
+            if len(buf) > limit:
+                return bytes(buf[:limit]), True
+        return bytes(buf), False
 
     @staticmethod
     def _iter_response_chunks(resp: Any):

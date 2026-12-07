@@ -1090,3 +1090,159 @@ def test_goto_direct_download_url_default_downloads_dir_and_centered_scroll(
     mgr.act(action="scroll", pixels=900)
     assert page.mouse.events == [("move", (640.0, 430.0)), ("wheel", (0, 900))]
     mgr.close()
+
+
+def test_linux_display_probe_and_headed_launch_failure_degrade_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate Wayland socket checking, cross-OS fingerprint alignment, and graceful stale-DISPLAY fallback."""
+    from azo_web_search.browser import gui_display_available
+
+    # 1. Wayland-only Linux env checks socket existence under XDG_RUNTIME_DIR.
+    monkeypatch.setattr("azo_web_search.browser.sys.platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    assert gui_display_available() is False
+    (tmp_path / "wayland-0").write_text("", encoding="utf-8")
+    assert gui_display_available() is True
+
+    # 2. Cross-OS fingerprint.json aligns to current host OS on load.
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / "fingerprint.json").write_text(json.dumps({"os": "macos", "window": [1280, 860]}), encoding="utf-8")
+    mgr = CamoufoxManager(profile)
+    fp = mgr._load_or_create_fingerprint_options()
+    assert fp["os"] == "linux"
+    assert json.loads((profile / "fingerprint.json").read_text(encoding="utf-8"))["os"] == "linux"
+
+    # 3. If headed launch fails (e.g. stale DISPLAY in tmux/SSH), handoff degrades to blocked=True cleanly.
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+
+    class _FailHeadedCM:
+        def __init__(self, kwargs: dict[str, Any]) -> None:
+            self.headless = bool(kwargs["headless"])
+            self.page = _FakePage(headless=self.headless, unlocked_flag=[False])
+
+        def __enter__(self) -> Any:
+            if not self.headless:
+                raise RuntimeError("Error: cannot open display: :99")
+
+            class _Ctx:
+                pages = [self.page]
+
+                def new_page(self_inner) -> Any:
+                    return self.page
+
+            return _Ctx()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    progress: list[dict[str, Any]] = []
+    mgr2 = CamoufoxManager(tmp_path / "p2", launcher=lambda **kw: _FailHeadedCM(kw))
+    out = mgr2.fetch_page("https://93.184.216.34/gated", auto_handoff=True, on_progress=progress.append)
+    assert out["blocked"] is True
+    assert "Could not open visible browser window" in out["block_reason"]
+    assert [e["kind"] for e in progress] == ["handoff_started", "handoff_failed"]
+    mgr2.close()
+
+
+def test_security_blocks_cgnat_embedded_ipv6_and_invalid_ports() -> None:
+    from azo_web_search.security import canonicalize_url, validate_url
+
+    # RFC 6598 CGNAT / Tailscale / Alibaba Cloud metadata must be blocked.
+    for blocked in (
+        "http://100.64.0.1/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:100.64.0.1]/",
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://example.com:99999/",
+    ):
+        with pytest.raises(UnsafeURLError):
+            validate_url(blocked, allow_private_network=False, resolve_dns=True)
+
+    # Malformed port in canonicalize_url must not crash with ValueError.
+    assert canonicalize_url("http://example.com:99999/foo") == "http://example.com:99999/foo"
+
+
+def test_download_strips_cookies_across_origins_sanitizes_dotfiles_and_rejects_redirect_loops(
+    tmp_path: Path,
+) -> None:
+    from azo_web_search.fetch import _sanitize_filename
+
+    assert _sanitize_filename(".bashrc") == "bashrc"
+    assert _sanitize_filename("..env") == "env"
+    assert _sanitize_filename("...") == ""
+
+    seen_calls: list[tuple[str, Any]] = []
+
+    class _RedirResp:
+        def __init__(self, status: int, headers: dict[str, str], body: bytes = b"") -> None:
+            self.status_code = status
+            self.headers = headers
+            self._body = body
+
+        def iter_content(self, chunk_size: int = 65536):
+            del chunk_size
+            if self._body:
+                yield self._body
+
+        def close(self) -> None:
+            return None
+
+    class _CrossOriginSession:
+        def __init__(self, responses: list[_RedirResp]) -> None:
+            self._responses = list(responses)
+
+        def get(self, url: str, **kwargs: Any) -> _RedirResp:
+            seen_calls.append((url, kwargs.get("cookies")))
+            return self._responses.pop(0)
+
+    fetcher = CurlCffiFetcher()
+    sess = _CrossOriginSession([
+        _RedirResp(302, {"location": "https://1.1.1.1/file.bin"}),
+        _RedirResp(200, {"content-type": "application/octet-stream"}, b"payload"),
+    ])
+    dl = fetcher.download(
+        "https://93.184.216.34/auth-dl",
+        path="out.bin",
+        cwd=str(tmp_path),
+        cookies={"session": "secret-token"},
+        session=sess,
+    )
+    assert Path(dl.path).read_bytes() == b"payload"
+    assert seen_calls[0][1] == {"session": "secret-token"}
+    assert seen_calls[1][1] is None  # Stripped on cross-origin redirect!
+
+    # Excessive redirects must raise rather than writing a 0-byte file from a closed 302 response.
+    loop_sess = _CrossOriginSession([_RedirResp(302, {"location": "https://93.184.216.34/loop"}) for _ in range(12)])
+    with pytest.raises(RuntimeError, match="Too many redirects"):
+        fetcher.download("https://93.184.216.34/loop", path="loop.bin", cwd=str(tmp_path), session=loop_sess)
+    assert not (tmp_path / "loop.bin").exists()
+
+
+def test_stale_aria_ref_fails_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+    page = _FakePage(headless=True, unlocked_flag=[True])
+
+    class _CM:
+        def __enter__(self) -> Any:
+            class _Ctx:
+                pages = [page]
+
+                def new_page(self_inner) -> Any:
+                    return page
+
+            return _Ctx()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **_kw: _CM())
+    mgr.open_url("https://example.com/")
+    with pytest.raises(ValueError, match="not in the latest snapshot"):
+        mgr.act(action="click", ref="e99")
+    mgr.close(shutdown_actor=True)
