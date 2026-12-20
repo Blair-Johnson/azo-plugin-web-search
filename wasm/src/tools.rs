@@ -677,14 +677,14 @@ pub fn apply_progress_item(
             let (notice_msg, status_label) = if reason == "verification" {
                 (
                     format!(
-                        "Browser verification needed for {domain} — complete it in the visible Camoufox window, then close the window to resume headless."
+                        "Browser verification needed for {domain} — complete it in the visible Camoufox window (auto-resumes once verified; close it anytime to return to headless)."
                     ),
                     format!("Waiting for browser verification ({domain})..."),
                 )
             } else {
                 (
                     format!(
-                        "Browser handoff opened for {domain} — interact in the visible Camoufox window, then close the window to resume headless."
+                        "Browser handoff opened for {domain} — interact in the visible Camoufox window (close the window to return to headless)."
                     ),
                     format!("Waiting for browser interaction ({domain})..."),
                 )
@@ -709,11 +709,20 @@ pub fn apply_progress_item(
                 .unwrap_or("verification")
                 .trim()
                 .to_ascii_lowercase();
+            let window_kept_open = item
+                .get("window_kept_open")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
             rt.active_handoff_ops.remove(op_id);
-            let done_msg = if reason == "verification" {
-                "Browser verification complete; resuming headless."
-            } else {
-                "Browser interaction complete; resuming headless."
+            let done_msg = match (reason == "verification", window_kept_open) {
+                (true, true) => {
+                    "Browser verification complete; keeping visible window open for collaboration (close anytime to return to headless)."
+                }
+                (false, true) => {
+                    "Browser handoff settled; keeping visible window open for collaboration (close anytime to return to headless)."
+                }
+                (true, false) => "Browser verification complete; resuming headless.",
+                (false, false) => "Browser interaction complete; resuming headless.",
             };
             ProgressEffect {
                 notice: Some(done_msg.to_string()),

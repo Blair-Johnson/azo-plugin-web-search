@@ -1518,3 +1518,201 @@ def test_headed_launch_strips_window_screen_xy_and_sanitizes_xulstore(
     assert "window.screenX" not in headed_cfg and "window.screenY" not in headed_cfg
     assert headed_cfg["navigator.userAgent"] == headless_cfg["navigator.userAgent"]
     assert headed_cfg["window.outerWidth"] == headless_cfg["window.outerWidth"]
+
+
+def test_inspect_page_gate_ignores_passive_invisible_recaptcha_but_catches_visible_widgets() -> None:
+    """Fandango-style passive reCAPTCHA Enterprise (size=invisible + g-recaptcha-response) must not trigger handoff."""
+    fandango_html = (
+        '<html><head><title>Choose Seats | Fandango</title>'
+        '<script src="https://www.google.com/recaptcha/enterprise.js?render=6LdKey"></script></head>'
+        '<body><div class="seat-map">Dune: Part Three</div>'
+        '<div class="grecaptcha-badge"><iframe src="https://www.google.com/recaptcha/enterprise/anchor?k=6LdKey&size=invisible"></iframe></div>'
+        '<textarea name="g-recaptcha-response" class="g-recaptcha-response"></textarea>'
+        '</body></html>'
+    )
+    passive = inspect_page_gate(
+        status=200,
+        url="https://tickets.fandango.com/mobileexpress/seatselection",
+        html=fandango_html,
+        extracted_text="Choose Seats Dune: Part Three",
+        frame_urls=[
+            "https://www.google.com/recaptcha/enterprise/anchor?ar=1&k=6LdKey&size=invisible&cb=123",
+        ],
+    )
+    assert passive.needs_human_handoff is False
+
+    # Passive v3 api.js?render=<sitekey> with no visible widget also does not trigger handoff.
+    v3_html = (
+        '<html><head><title>Shop</title>'
+        '<script src="https://www.google.com/recaptcha/api.js?render=6LcSiteKey"></script></head>'
+        '<body><main>Product details</main>'
+        '<div class="g-recaptcha" data-size="invisible"></div></body></html>'
+    )
+    v3_gate = inspect_page_gate(
+        status=200,
+        url="https://shop.example/item",
+        html=v3_html,
+        extracted_text="Product details",
+        frame_urls=[],
+    )
+    assert v3_gate.needs_human_handoff is False
+
+    # Real visible reCAPTCHA v2 widget (HTML or non-invisible anchor/bframe) STILL triggers handoff.
+    visible_widget = inspect_page_gate(
+        status=200,
+        url="https://protected.example/form",
+        html='<html><head><title>Verify</title></head><body><form><div class="g-recaptcha" data-sitekey="abc"></div></form></body></html>',
+        extracted_text="Submit",
+        frame_urls=[],
+    )
+    assert visible_widget.needs_human_handoff is True
+
+    bframe_challenge = inspect_page_gate(
+        status=200,
+        url="https://protected.example/form",
+        html="<html><head><title>Checkout</title></head><body><main>Short</main></body></html>",
+        extracted_text="Short",
+        frame_urls=["https://www.google.com/recaptcha/enterprise/bframe?hl=en&k=6LdKey"],
+    )
+    assert bframe_challenge.needs_human_handoff is True
+
+
+def test_collaborative_headed_handoff_auto_settles_stays_open_and_resumes_headless_on_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate clearance auto-settles without closing the window, allows live headed collaboration, then resumes headless on close."""
+    monkeypatch.setattr("azo_web_search.browser.gui_display_available", lambda: True)
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+
+    launches: list[bool] = []
+    pages_created: list[Any] = []
+    unlocked = [False]
+    ticks = [0]
+
+    class _CollabPage:
+        def __init__(self, *, headless: bool) -> None:
+            self.headless = headless
+            self.url = ""
+            self._closed = False
+            self._callbacks: dict[str, list[Any]] = {}
+            self.main_frame = self
+            self._locator = _FakeLocator('- document:\n  - heading "Dashboard"\n  - button "Continue"')
+
+        def on(self, name: str, cb: Any) -> None:
+            self._callbacks.setdefault(name, []).append(cb)
+
+        def remove_listener(self, name: str, cb: Any) -> None:
+            lst = self._callbacks.get(name, [])
+            if cb in lst:
+                lst.remove(cb)
+
+        def goto(self, url: str, **_kwargs: Any) -> Any:
+            self.url = url
+
+            class _Resp:
+                status = 200 if unlocked[0] else 403
+
+            return _Resp()
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def title(self) -> str:
+            return "Dashboard" if unlocked[0] else "Just a moment..."
+
+        def content(self) -> str:
+            if unlocked[0]:
+                return "<html><head><title>Dashboard</title></head><body><main><h1>Dashboard</h1><p>Welcome back</p></main></body></html>"
+            return "<html><head><title>Just a moment...</title></head><body><div class='cf-challenge'>Verify you are human</div></body></html>"
+
+        def evaluate(self, _expr: str) -> str:
+            return "complete"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            if not self.headless:
+                ticks[0] += 1
+                if ticks[0] == 2:
+                    # Simulate user solving CAPTCHA and landing on unlocked page WITHOUT closing the window!
+                    unlocked[0] = True
+                    self.url = "https://app.example/dashboard"
+
+        def locator(self, _sel: str) -> _FakeLocator:
+            return self._locator
+
+        def get_by_role(self, _role: str, **_kwargs: Any) -> _FakeLocator:
+            return self._locator
+
+        def screenshot(self, **_kwargs: Any) -> bytes:
+            return b"\x89PNG\r\n\x1a\n" + (b"\x01" * 10_000)
+
+    class _CollabCM:
+        def __init__(self, kwargs: dict[str, Any]) -> None:
+            self.headless = bool(kwargs["headless"])
+            self.page = _CollabPage(headless=self.headless)
+
+        def __enter__(self) -> Any:
+            launches.append(self.headless)
+            pages_created.append(self.page)
+
+            class _Ctx:
+                pages = [self.page]
+
+                def new_page(self_inner) -> Any:
+                    return self.page
+
+                def on(self_inner, name: str, cb: Any) -> None:
+                    self.page.on(name, cb)
+
+                def remove_listener(self_inner, name: str, cb: Any) -> None:
+                    self.page.remove_listener(name, cb)
+
+            return _Ctx()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **kw: _CollabCM(kw))
+    mgr._handoff_unlock_settle_s = 0.05
+    progress: list[dict[str, Any]] = []
+
+    # 1. Headless hits CF gate -> opens visible headed window -> user solves gate -> auto-settles while keeping window OPEN!
+    res = mgr.open_url("https://app.example/dashboard", auto_handoff=True, on_progress=progress.append)
+    assert res["blocked"] is False
+    assert res["handoff_used"] is True
+    assert res["window_kept_open"] is True
+    assert mgr._is_headless is False
+    assert launches == [True, False]  # Did NOT close headed or relaunch headless!
+    assert progress[-1]["kind"] == "handoff_resumed"
+    assert progress[-1]["window_kept_open"] is True
+    assert '[ref=e1]' in res["snapshot"]
+
+    # 2. Agent can collaborate directly on the open visible window (snapshot + act stay headed!).
+    snap = mgr.snapshot(mode="screenshot")
+    assert len(snap["attachments"]) == 1
+    assert launches == [True, False]  # Still the same open headed window!
+
+    # 3. User later closes the visible window -> next snapshot seamlessly relaunches headless at the last headed URL!
+    headed_page = pages_created[-1]
+    headed_page._closed = True
+    snap2 = mgr.snapshot(mode="aria")
+    assert mgr._is_headless is True
+    assert launches == [True, False, True]
+    assert snap2["url"] == "https://app.example/dashboard"
+    assert '[ref=e1]' in snap2["content"]
+
+    mgr.close(shutdown_actor=True)
+
+
+def test_snapshot_fails_fast_during_active_handoff(tmp_path: Path) -> None:
+    """Calling snapshot while a visible handoff is actively waiting fails fast instead of blocking for 45s."""
+    mgr = CamoufoxManager(tmp_path / "profile")
+    with mgr._proc_lock:
+        mgr._handoff_active = True
+        mgr._handoff_domain = "tickets.example.com"
+    try:
+        with pytest.raises(RuntimeError, match="waiting for user handoff"):
+            mgr.snapshot(mode="screenshot")
+    finally:
+        with mgr._proc_lock:
+            mgr._handoff_active = False
+            mgr._handoff_domain = ""

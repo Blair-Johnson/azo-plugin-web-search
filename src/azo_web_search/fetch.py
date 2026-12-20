@@ -33,14 +33,19 @@ _CHALLENGE_BODY_MARKERS: tuple[str, ...] = (
     "cf-challenge",
     "cf_chl_opt",
     "__cf_chl_",
-    "g-recaptcha",
-    "google.com/recaptcha/api.js",
-    "recaptcha.net/recaptcha/api.js",
     "h-captcha",
     "hcaptcha.com/1/api.js",
     "captcha-delivery.com",
     "px-captcha",
     "verify you are human",
+)
+_VISIBLE_RECAPTCHA_CLASS_RE = re.compile(
+    r"""<[^>]*\bclass\s*=\s*["'][^"']*(?<![a-z0-9_-])g-recaptcha(?![a-z0-9_-])[^"']*["'][^>]*>""",
+    re.IGNORECASE,
+)
+_VISIBLE_RECAPTCHA_API_RE = re.compile(
+    r"""(?:google\.com|recaptcha\.net)/recaptcha/api\.js(?![^"'\s>]*[?&]render=(?!explicit\b))""",
+    re.IGNORECASE,
 )
 _CHALLENGE_FRAME_MARKERS: tuple[str, ...] = (
     "google.com/recaptcha",
@@ -52,6 +57,23 @@ _CHALLENGE_FRAME_MARKERS: tuple[str, ...] = (
     "funcaptcha.com",
     "geo.captcha-delivery.com",
 )
+
+
+def _is_passive_challenge_frame(frame_url: str) -> bool:
+    """Return True for passive background anti-bot badges (e.g. reCAPTCHA v3/Enterprise size=invisible)."""
+    lower = (frame_url or "").lower()
+    if ("google.com/recaptcha" in lower or "recaptcha.net/recaptcha" in lower) and "/anchor" in lower:
+        return "size=invisible" in lower
+    return False
+
+
+def _has_visible_recaptcha_markup(lower_html: str) -> bool:
+    """Detect interactive reCAPTCHA widgets while ignoring passive v3/Enterprise badges & g-recaptcha-response textareas."""
+    for m in _VISIBLE_RECAPTCHA_CLASS_RE.finditer(lower_html):
+        tag = m.group(0)
+        if 'data-size="invisible"' not in tag and "data-size='invisible'" not in tag:
+            return True
+    return bool(_VISIBLE_RECAPTCHA_API_RE.search(lower_html))
 _LOGIN_PATH_MARKERS: tuple[str, ...] = ("/login", "/signin", "/sign-in", "/auth/login", "/sso/")
 _JS_SHELL_MARKERS: tuple[str, ...] = (
     "you need to enable javascript to run this app",
@@ -454,7 +476,10 @@ def inspect_page_gate(
     text_len = len((extracted_text or "").strip())
     lower_frames = [str(u or "").lower() for u in (frame_urls or ())]
     has_challenge_frame = any(
-        marker in furl for furl in lower_frames for marker in _CHALLENGE_FRAME_MARKERS
+        marker in furl
+        for furl in lower_frames
+        if not _is_passive_challenge_frame(furl)
+        for marker in _CHALLENGE_FRAME_MARKERS
     )
 
     # 1. Explicit CAPTCHA / Turnstile / human-verification challenge (main HTML or child iframe).
@@ -462,6 +487,7 @@ def inspect_page_gate(
         has_challenge_frame
         or _CHALLENGE_TITLE_RE.search(title)
         or any(marker in lower_html for marker in _CHALLENGE_BODY_MARKERS)
+        or _has_visible_recaptcha_markup(lower_html)
     ):
         if text_len < 1200 or status in (401, 403, 429, 503):
             return GateInspection(

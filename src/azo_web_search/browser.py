@@ -95,6 +95,9 @@ _ARIA_RETRY_TIMEOUT_MS = 10_000
 _SCREENSHOT_TIMEOUT_MS = 15_000
 _SCREENSHOT_RETRY_TIMEOUT_MS = 15_000
 _ACTOR_CANCEL_GRACE_S = 2.5
+_HANDOFF_UNLOCK_SETTLE_S = 1.5
+_BLANK_SCREENSHOT_MAX_BYTES = 8_192
+_BLANK_SCREENSHOT_SETTLE_MS = 1_500
 
 
 class HandoffUnavailableError(RuntimeError):
@@ -206,13 +209,14 @@ def annotate_aria_snapshot(raw_snapshot: str) -> tuple[str, dict[str, dict[str, 
 
 @dataclass
 class HandoffCapture:
-    """Latest page state captured from the visible headed window before the user closed it."""
+    """Latest page state captured from the visible headed window during handoff."""
 
     url: str
     title: str = ""
     html: str = ""
     markdown: str = ""
     unlocked: bool = False
+    window_kept_open: bool = False
 
 
 def _collect_frame_urls(page: Any) -> list[str]:
@@ -390,17 +394,31 @@ class CamoufoxManager:
         self._driver_pid: int | None = None
         self._wedged_aborted: bool = False
         self._cancel_grace_s: float = _ACTOR_CANCEL_GRACE_S
+        self._handoff_active: bool = False
+        self._handoff_domain: str = ""
+        self._handoff_unlock_settle_s: float = _HANDOFF_UNLOCK_SETTLE_S
+        self._last_headed_url: str = ""
 
     def _run_on_actor(
         self,
         fn: Callable[[], Any],
         *,
         cancel_event: threading.Event | None = None,
+        allow_during_handoff: bool = False,
     ) -> Any:
         if self._actor_thread is not None and threading.current_thread() is self._actor_thread:
             return fn()
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("Browser operation cancelled.")
+        if not allow_during_handoff:
+            with self._proc_lock:
+                in_handoff = self._handoff_active
+                handoff_domain = self._handoff_domain
+            if in_handoff:
+                raise RuntimeError(
+                    f"Browser is waiting for user handoff in the visible window ({handoff_domain}). "
+                    "It will resume automatically once verification completes, or close the window to return to headless."
+                )
         with self._actor_lock:
             if self._actor_thread is None or not self._actor_thread.is_alive():
                 self._actor_thread = threading.Thread(
@@ -652,9 +670,71 @@ class CamoufoxManager:
         self._is_headless = bool(headless)
         pages = getattr(context, "pages", None) or []
         self._page = pages[0] if pages else context.new_page()
+        if not self._is_headless:
+            if initial_url and initial_url.startswith(("http://", "https://")):
+                self._last_headed_url = initial_url
+            self._attach_headed_url_tracker_locked(self._page)
+        else:
+            self._last_headed_url = ""
         self._refs = {}
         self._last_used = time.monotonic()
         return context
+
+    def _attach_headed_url_tracker_locked(self, page: Any) -> None:
+        if not callable(getattr(page, "on", None)):
+            return
+
+        def _on_nav(frame: Any) -> None:
+            try:
+                if frame == getattr(page, "main_frame", None):
+                    f_url = str(getattr(frame, "url", "") or "")
+                    if f_url.startswith(("http://", "https://")):
+                        self._last_headed_url = f_url
+            except Exception:
+                pass
+
+        try:
+            page.on("framenavigated", _on_nav)
+        except Exception:
+            pass
+
+    def _is_page_live(self, page: Any) -> bool:
+        if page is None:
+            return False
+        is_closed_fn = getattr(page, "is_closed", None)
+        if callable(is_closed_fn):
+            try:
+                return not bool(is_closed_fn())
+            except Exception:
+                return False
+        return True
+
+    def _find_live_page_locked(self) -> Any | None:
+        if self._context is None:
+            return None
+        if self._is_page_live(self._page):
+            return self._page
+        try:
+            pages = list(getattr(self._context, "pages", None) or [])
+        except Exception:
+            pages = []
+        for candidate in reversed(pages):
+            if self._is_page_live(candidate):
+                self._page = candidate
+                if not self._is_headless:
+                    self._attach_headed_url_tracker_locked(candidate)
+                return candidate
+        return None
+
+    def _record_headed_url_locked(self, page: Any) -> None:
+        if self._is_headless or page is None:
+            return
+        try:
+            cur = str(getattr(page, "url", "") or "")
+            if cur.startswith(("http://", "https://")):
+                self._last_headed_url = cur
+        except Exception:
+            pass
 
     def _route_guard_locked(self, route: Any) -> None:
         """Abort Playwright requests (redirects, iframes, XHR/fetch) targeting blocked private hosts."""
@@ -676,12 +756,51 @@ class CamoufoxManager:
         except Exception:
             pass
 
-    def _ensure_page_locked(self, *, headless: bool = True, initial_url: str | None = None) -> Any:
+    def _ensure_page_locked(
+        self,
+        *,
+        headless: bool | None = None,
+        initial_url: str | None = None,
+    ) -> Any:
+        """Return an active page. When ``headless=None``, keep an open headed window alive or fall back to headless."""
+        if headless is None:
+            live = self._find_live_page_locked()
+            if live is not None:
+                self._record_headed_url_locked(live)
+                self._last_used = time.monotonic()
+                return live
+            # No live page (never opened, or user closed the visible headed window) -> launch headless.
+            headless = True
         self._open_context_locked(headless=headless, initial_url=initial_url)
-        if self._page is None or (callable(getattr(self._page, "is_closed", None)) and self._page.is_closed()):
+        live = self._find_live_page_locked()
+        if live is None:
             self._page = self._context.new_page()
+            if not self._is_headless:
+                self._attach_headed_url_tracker_locked(self._page)
         self._last_used = time.monotonic()
         return self._page
+
+    def _ensure_session_page_locked(self, *, allow_private_network: bool = False) -> Any:
+        """Return the active tab, seamlessly resuming headless on the last URL if the user closed a headed window."""
+        live = self._find_live_page_locked()
+        if live is not None:
+            self._record_headed_url_locked(live)
+            self._last_used = time.monotonic()
+            return live
+
+        restore_url = self._last_headed_url if not self._is_headless else ""
+        if restore_url:
+            validated = validate_url(restore_url, allow_private_network=allow_private_network)
+            self._allow_private_network = allow_private_network
+            self._close_locked()
+            page = self._ensure_page_locked(headless=True)
+            page.goto(validated, wait_until="domcontentloaded", timeout=45_000)
+            if callable(getattr(page, "wait_for_timeout", None)):
+                page.wait_for_timeout(400)
+            self._last_used = time.monotonic()
+            return page
+
+        raise RuntimeError("No browser page is open; call browser_open(url) first.")
 
     def _close_locked(self) -> None:
         cm = self._cm
@@ -709,7 +828,7 @@ class CamoufoxManager:
             has_actor = actor is not None and actor.is_alive()
         if not has_actor:
             return _do()
-        msg = str(self._run_on_actor(_do))
+        msg = str(self._run_on_actor(_do, allow_during_handoff=True))
         if shutdown_actor:
             stop_item = _ActorWorkItem(
                 fn=None,
@@ -749,40 +868,59 @@ class CamoufoxManager:
         url: str,
         *,
         reason: str = "verification",
+        stay_open_on_unlock: bool = True,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         cancel_event: threading.Event | None = None,
         timeout: float = 300.0,
     ) -> HandoffCapture:
-        """Close headless, launch visible Camoufox on same profile, capture state before close, return HandoffCapture."""
+        """Open (or reuse) a visible Camoufox window on the same profile; auto-resumes when unlocked or on close."""
         domain = extract_domain(url) or url
         if on_progress is not None:
             on_progress({"kind": "handoff_started", "reason": reason, "domain": domain, "url": url})
 
-        # Flush headless profile cleanly before launching headed directly to url (no about:blank flash).
-        self._close_locked()
-        try:
-            page = self._ensure_page_locked(headless=False, initial_url=url)
-        except Exception as exc:
+        reusing_headed = (not self._is_headless) and (self._find_live_page_locked() is not None)
+        if reusing_headed:
+            page = self._page
+        else:
+            # Flush headless profile cleanly before launching headed directly to url (no about:blank flash).
             self._close_locked()
-            if on_progress is not None:
-                on_progress({"kind": "handoff_failed", "reason": reason, "domain": domain, "url": url})
-            raise HandoffUnavailableError(
-                f"Could not open visible browser window for {domain}: {exc}"
-            ) from exc
+            try:
+                page = self._ensure_page_locked(headless=False, initial_url=url)
+            except Exception as exc:
+                self._close_locked()
+                if on_progress is not None:
+                    on_progress({"kind": "handoff_failed", "reason": reason, "domain": domain, "url": url})
+                raise HandoffUnavailableError(
+                    f"Could not open visible browser window for {domain}: {exc}"
+                ) from exc
+
         capture = HandoffCapture(url=url)
         closed_evt = threading.Event()
         last_snap_at = 0.0
+        doc_loading = False
+
+        def _check_not_loading() -> bool:
+            eval_fn = getattr(page, "evaluate", None)
+            if not callable(eval_fn):
+                return True
+            try:
+                state = str(eval_fn("() => document.readyState") or "")
+                return state != "loading"
+            except Exception:
+                return False
 
         def _snapshot_headed() -> None:
-            nonlocal last_snap_at
+            nonlocal last_snap_at, doc_loading
             try:
                 if closed_evt.is_set() or (callable(getattr(page, "is_closed", None)) and page.is_closed()):
                     return
                 cur_url = str(getattr(page, "url", "") or "")
                 if cur_url.startswith(("http://", "https://")):
                     capture.url = cur_url
+                    self._last_headed_url = cur_url
                 title = str(page.title() or "") if callable(getattr(page, "title", None)) else ""
                 html = str(page.content() or "") if callable(getattr(page, "content", None)) else ""
+                doc_loading = not _check_not_loading()
                 if html:
                     md = extract_markdown(html, url=capture.url)
                     gate = inspect_page_gate(
@@ -804,6 +942,7 @@ class CamoufoxManager:
             try:
                 if frame == page.main_frame and frame.url and frame.url.startswith(("http://", "https://")):
                     capture.url = frame.url
+                    self._last_headed_url = frame.url
             except Exception:
                 pass
 
@@ -813,54 +952,131 @@ class CamoufoxManager:
         def _on_close(*_args: Any) -> None:
             closed_evt.set()
 
-        if callable(getattr(page, "on", None)):
+        can_listen_page = callable(getattr(page, "on", None))
+        can_remove_page = callable(getattr(page, "remove_listener", None))
+        can_listen_ctx = callable(getattr(self._context, "on", None))
+        can_remove_ctx = callable(getattr(self._context, "remove_listener", None))
+
+        if can_listen_page:
             page.on("framenavigated", _track_url)
             page.on("domcontentloaded", _on_load)
             page.on("load", _on_load)
             page.on("close", _on_close)
-        if callable(getattr(self._context, "on", None)):
+        if can_listen_ctx:
             self._context.on("close", _on_close)
 
+        with self._proc_lock:
+            self._handoff_active = True
+            self._handoff_domain = domain
+
         try:
-            # If the browser launched directly onto url (via args=[url]), avoid a duplicate goto.
-            cur_initial = str(getattr(page, "url", "") or "")
-            if not cur_initial.startswith(("http://", "https://")):
-                page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-            _snapshot_headed()
-        except Exception:
-            # Even if initial navigation times out on a slow gate, keep the window open for the user.
-            pass
-
-        deadline = time.monotonic() + timeout
-        while not closed_evt.is_set():
-            if cancel_event is not None and cancel_event.is_set():
-                self._close_locked()
-                raise RuntimeError("Browser handoff cancelled.")
-            if time.monotonic() >= deadline:
-                self._close_locked()
-                raise TimeoutError(f"Timed out waiting for user {reason} on {domain}.")
             try:
-                if callable(getattr(page, "is_closed", None)) and page.is_closed():
-                    break
-                cur = str(getattr(page, "url", "") or "")
-                if cur.startswith(("http://", "https://")):
-                    capture.url = cur
-                if (time.monotonic() - last_snap_at) >= 0.15:
-                    _snapshot_headed()
-                # Pump Playwright's sync event loop briefly so close/load/navigation callbacks fire.
-                if callable(getattr(page, "wait_for_timeout", None)):
-                    page.wait_for_timeout(100)
-                else:
-                    time.sleep(0.1)
+                # If the browser launched directly onto url (via args=[url]), avoid a duplicate goto.
+                cur_initial = str(getattr(page, "url", "") or "")
+                if not cur_initial.startswith(("http://", "https://")):
+                    page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+                _snapshot_headed()
             except Exception:
-                # Target/browser closed by user.
-                break
+                # Even if initial navigation times out on a slow gate, keep the window open for the user.
+                pass
 
-        # Ensure headed process exits cleanly and flushes SQLite cookies/storage.
+            # Auto-settle once verification/login clears (for automatic gate handoffs, or explicit
+            # handoffs that started on a gated page) so the user doesn't have to close the window.
+            auto_settle_enabled = stay_open_on_unlock and (
+                reason == "verification" or not capture.unlocked
+            )
+            unlocked_since: float | None = None
+            unlocked_url = ""
+
+            deadline = time.monotonic() + timeout
+            while not closed_evt.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    self._close_locked()
+                    raise RuntimeError("Browser handoff cancelled.")
+                if time.monotonic() >= deadline:
+                    self._close_locked()
+                    raise TimeoutError(f"Timed out waiting for user {reason} on {domain}.")
+                try:
+                    if callable(getattr(page, "is_closed", None)) and page.is_closed():
+                        break
+                    cur = str(getattr(page, "url", "") or "")
+                    if cur.startswith(("http://", "https://")):
+                        capture.url = cur
+                        self._last_headed_url = cur
+                    if (time.monotonic() - last_snap_at) >= 0.15:
+                        _snapshot_headed()
+                    if (
+                        auto_settle_enabled
+                        and not closed_evt.is_set()
+                        and capture.unlocked
+                        and not doc_loading
+                        and capture.url.startswith(("http://", "https://"))
+                        and (capture.markdown.strip() or capture.title.strip())
+                    ):
+                        now = time.monotonic()
+                        if unlocked_since is None or capture.url != unlocked_url:
+                            unlocked_since = now
+                            unlocked_url = capture.url
+                        elif (now - unlocked_since) >= self._handoff_unlock_settle_s:
+                            capture.window_kept_open = True
+                            break
+                    else:
+                        unlocked_since = None
+                        unlocked_url = ""
+                    # Pump Playwright's sync event loop briefly so close/load/navigation callbacks fire.
+                    if callable(getattr(page, "wait_for_timeout", None)):
+                        page.wait_for_timeout(100)
+                    else:
+                        time.sleep(0.1)
+                except Exception:
+                    # Target/browser closed by user.
+                    break
+        finally:
+            with self._proc_lock:
+                self._handoff_active = False
+                self._handoff_domain = ""
+            if can_remove_page:
+                for ev, cb in (
+                    ("framenavigated", _track_url),
+                    ("domcontentloaded", _on_load),
+                    ("load", _on_load),
+                    ("close", _on_close),
+                ):
+                    try:
+                        page.remove_listener(ev, cb)
+                    except Exception:
+                        pass
+            if can_remove_ctx and self._context is not None:
+                try:
+                    self._context.remove_listener("close", _on_close)
+                except Exception:
+                    pass
+
+        if capture.window_kept_open:
+            self._last_headed_url = capture.url
+            self.mark_url_preferred(capture.url)
+            if on_progress is not None:
+                on_progress({
+                    "kind": "handoff_resumed",
+                    "reason": reason,
+                    "domain": domain,
+                    "url": capture.url,
+                    "window_kept_open": True,
+                })
+            return capture
+
+        # User closed the window: ensure headed process exits cleanly and flushes SQLite cookies/storage.
         self._close_locked()
+        self._last_headed_url = ""
         self.mark_url_preferred(capture.url)
         if on_progress is not None:
-            on_progress({"kind": "handoff_resumed", "reason": reason, "domain": domain, "url": capture.url})
+            on_progress({
+                "kind": "handoff_resumed",
+                "reason": reason,
+                "domain": domain,
+                "url": capture.url,
+                "window_kept_open": False,
+            })
         return capture
 
     def _resume_browser_after_handoff_locked(
@@ -871,8 +1087,26 @@ class CamoufoxManager:
         wait_until: str = "domcontentloaded",
         allow_private_network: bool = False,
     ) -> dict[str, Any]:
-        """Relaunch headless on the saved profile, preserving captured POST/SPA results if GET diverges."""
+        """Keep live headed tab for collaboration when auto-settled, or relaunch headless when closed."""
         self._allow_private_network = allow_private_network
+        if capture.window_kept_open:
+            live = self._find_live_page_locked()
+            if live is not None:
+                self._record_headed_url_locked(live)
+                h_url, h_title = self._read_page_url_and_title_locked(live)
+                if h_url.startswith(("http://", "https://")):
+                    validate_url(h_url, allow_private_network=allow_private_network)
+                snapshot = self._capture_aria_locked(live)
+                return {
+                    "url": h_url or capture.url,
+                    "title": h_title or capture.title,
+                    "snapshot": snapshot,
+                    "blocked": False,
+                    "handoff_used": True,
+                    "handoff_reason": handoff_reason,
+                    "window_kept_open": True,
+                }
+
         page = self._ensure_page_locked(headless=True)
         resumed_url = validate_url(capture.url, allow_private_network=allow_private_network)
         resp = page.goto(resumed_url, wait_until=wait_until, timeout=45_000)
@@ -1037,12 +1271,28 @@ class CamoufoxManager:
                 return bytes(page.screenshot(type="png"))
 
         try:
-            return _call(timeout_ms=_SCREENSHOT_TIMEOUT_MS, disable_animations=False)
+            png_bytes = _call(timeout_ms=_SCREENSHOT_TIMEOUT_MS, disable_animations=False)
         except Exception:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Browser operation cancelled.")
             self._wait_dom_ready_best_effort(page)
-            return _call(timeout_ms=_SCREENSHOT_RETRY_TIMEOUT_MS, disable_animations=True)
+            png_bytes = _call(timeout_ms=_SCREENSHOT_RETRY_TIMEOUT_MS, disable_animations=True)
+
+        # On slow SPAs (e.g. React boot splash / pre-hydration background), an immediate capture
+        # can grab a tiny solid-color PNG (<8 KiB). Wait briefly once and re-capture if needed.
+        if (
+            len(png_bytes) < _BLANK_SCREENSHOT_MAX_BYTES
+            and callable(getattr(page, "wait_for_timeout", None))
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            try:
+                page.wait_for_timeout(_BLANK_SCREENSHOT_SETTLE_MS)
+                retry_png = _call(timeout_ms=_SCREENSHOT_RETRY_TIMEOUT_MS, disable_animations=False)
+                if len(retry_png) > len(png_bytes):
+                    png_bytes = retry_png
+            except Exception:
+                pass
+        return png_bytes
 
     def _read_page_state_locked(self, page: Any) -> tuple[str, str, str, str]:
         final_url, title = self._read_page_url_and_title_locked(page)
@@ -1082,7 +1332,7 @@ class CamoufoxManager:
         target = validate_url(url, allow_private_network=allow_private_network)
         with self._lock:
             self._allow_private_network = allow_private_network
-            page = self._ensure_page_locked(headless=True)
+            page = self._ensure_page_locked(headless=None)
             resp = page.goto(target, wait_until="commit" if _looks_like_binary_or_static_asset(target) else "domcontentloaded", timeout=45_000)
             status = int(resp.status) if resp is not None and getattr(resp, "status", None) else 200
             resp_headers = getattr(resp, "headers", None) or {}
@@ -1291,7 +1541,7 @@ class CamoufoxManager:
         target = validate_url(url, allow_private_network=allow_private_network)
         with self._lock:
             self._allow_private_network = allow_private_network
-            page = self._ensure_page_locked(headless=True)
+            page = self._ensure_page_locked(headless=None)
             captured_dl: list[Any] = []
             can_listen = callable(getattr(page, "on", None)) and callable(getattr(page, "remove_listener", None))
 
@@ -1405,9 +1655,7 @@ class CamoufoxManager:
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            if self._page is None or (callable(getattr(self._page, "is_closed", None)) and self._page.is_closed()):
-                raise RuntimeError("No browser page is open; call browser_open(url) first.")
-            page = self._page
+            page = self._ensure_session_page_locked(allow_private_network=self._allow_private_network)
             self._last_used = time.monotonic()
             if mode == "screenshot":
                 png_bytes = self._capture_screenshot_locked(page, cancel_event=cancel_event)
@@ -1533,11 +1781,13 @@ class CamoufoxManager:
             if action == "handoff":
                 target_url = url.strip() if url else ""
                 if not target_url:
-                    if self._page is None or (
-                        callable(getattr(self._page, "is_closed", None)) and self._page.is_closed()
-                    ):
+                    live = self._find_live_page_locked()
+                    if live is not None:
+                        target_url = str(getattr(live, "url", "") or "")
+                    elif not self._is_headless and self._last_headed_url:
+                        target_url = self._last_headed_url
+                    else:
                         raise RuntimeError("No browser page is open; pass url or call browser_open(url) first.")
-                    target_url = str(getattr(self._page, "url", "") or "")
                 validated_target = validate_url(target_url, allow_private_network=allow_private_network)
                 if not gui_display_available():
                     return {
@@ -1567,10 +1817,8 @@ class CamoufoxManager:
                     handoff_reason="interaction",
                     allow_private_network=allow_private_network,
                 )
-            if self._page is None or (callable(getattr(self._page, "is_closed", None)) and self._page.is_closed()):
-                raise RuntimeError("No browser page is open; call browser_open(url) first.")
             self._allow_private_network = allow_private_network
-            page = self._page
+            page = self._ensure_session_page_locked(allow_private_network=allow_private_network)
             self._last_used = time.monotonic()
 
             downloaded_info: dict[str, Any] | None = None
@@ -1884,7 +2132,7 @@ class CamoufoxManager:
 
         with self._lock:
             self._allow_private_network = allow_private_network
-            page = self._ensure_page_locked(headless=True)
+            page = self._ensure_page_locked(headless=None)
             cookies_map, ua = self._extract_context_cookies_and_ua_locked(target)
             headers = {"User-Agent": ua} if ua else None
 
@@ -2031,7 +2279,7 @@ class CamoufoxManager:
                         }
                     handoff_used = True
                     target = validate_url(capture.url, allow_private_network=allow_private_network)
-                    page = self._ensure_page_locked(headless=True)
+                    page = self._ensure_page_locked(headless=None if capture.window_kept_open else True)
                 elif status < 400 and mime == "text/html" and html:
                     # Normal rendered HTML page (not gated): save the rendered DOM directly to disk.
                     encoded = html.encode("utf-8")
