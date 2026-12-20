@@ -456,10 +456,19 @@ pub fn handoff_note(payload: &JsonValue) -> &'static str {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if reason == "verification" {
-        "User completed verification in a visible browser window."
-    } else {
-        "User completed interaction in a visible browser window."
+    let kept_open = payload
+        .get("window_kept_open")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    match (reason == "verification", kept_open) {
+        (true, true) => {
+            "Verification complete — visible browser window remains open for collaboration (close anytime to return to headless)."
+        }
+        (false, true) => {
+            "Visible browser window is open for live collaboration (user can interact directly or close it anytime to return to headless)."
+        }
+        (true, false) => "User completed verification in a visible browser window.",
+        (false, false) => "User completed interaction in a visible browser window.",
     }
 }
 

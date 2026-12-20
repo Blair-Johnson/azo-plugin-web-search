@@ -1716,3 +1716,84 @@ def test_snapshot_fails_fast_during_active_handoff(tmp_path: Path) -> None:
         with mgr._proc_lock:
             mgr._handoff_active = False
             mgr._handoff_domain = ""
+
+
+def test_explicit_handoff_on_unlocked_page_completes_promptly_and_stays_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit browser_act(action='handoff') on an unlocked page notifies completion promptly while keeping window open."""
+    monkeypatch.setattr("azo_web_search.browser.gui_display_available", lambda: True)
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+
+    launches: list[bool] = []
+
+    class _UnlockedPage:
+        def __init__(self, *, headless: bool) -> None:
+            self.headless = headless
+            self.url = "https://tickets.fandango.com/mobileexpress/seatselection"
+            self._closed = False
+            self.main_frame = self
+            self._locator = _FakeLocator('- document:\n  - heading "Choose Seats"\n  - button "Seat D5"')
+
+        def goto(self, url: str, **_kwargs: Any) -> Any:
+            self.url = url
+
+            class _Resp:
+                status = 200
+
+            return _Resp()
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def title(self) -> str:
+            return "Choose Seats | Fandango"
+
+        def content(self) -> str:
+            return "<html><head><title>Choose Seats | Fandango</title></head><body><main>Choose Seats</main></body></html>"
+
+        def evaluate(self, _expr: str) -> str:
+            return "complete"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            import time as _t
+
+            _t.sleep(0.02)
+
+        def locator(self, _sel: str) -> _FakeLocator:
+            return self._locator
+
+    class _UnlockedCM:
+        def __init__(self, kwargs: dict[str, Any]) -> None:
+            self.headless = bool(kwargs["headless"])
+            self.page = _UnlockedPage(headless=self.headless)
+
+        def __enter__(self) -> Any:
+            launches.append(self.headless)
+
+            class _Ctx:
+                pages = [self.page]
+
+                def new_page(self_inner) -> Any:
+                    return self.page
+
+            return _Ctx()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **kw: _UnlockedCM(kw))
+    mgr._handoff_unlock_settle_s = 0.05
+    progress: list[dict[str, Any]] = []
+
+    mgr.open_url("https://tickets.fandango.com/mobileexpress/seatselection")
+    res = mgr.act(action="handoff", on_progress=progress.append)
+    assert res["blocked"] is False
+    assert res["handoff_used"] is True
+    assert res["handoff_reason"] == "interaction"
+    assert res["window_kept_open"] is True
+    assert mgr._is_headless is False
+    assert launches == [True, False]
+    assert [p["kind"] for p in progress] == ["handoff_started", "handoff_resumed"]
+    assert progress[-1]["window_kept_open"] is True
+    mgr.close(shutdown_actor=True)

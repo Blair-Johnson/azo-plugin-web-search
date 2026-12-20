@@ -975,15 +975,22 @@ class CamoufoxManager:
                 cur_initial = str(getattr(page, "url", "") or "")
                 if not cur_initial.startswith(("http://", "https://")):
                     page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+                else:
+                    self._wait_dom_ready_best_effort(page, timeout_ms=5_000)
                 _snapshot_headed()
             except Exception:
                 # Even if initial navigation times out on a slow gate, keep the window open for the user.
                 pass
 
-            # Auto-settle once verification/login clears (for automatic gate handoffs, or explicit
-            # handoffs that started on a gated page) so the user doesn't have to close the window.
-            auto_settle_enabled = stay_open_on_unlock and (
-                reason == "verification" or not capture.unlocked
+            # Auto-settle once the page is unlocked and settled so the visible window stays open
+            # for live collaboration without forcing the user to close it first.
+            # When an explicit handoff starts on an already-unlocked page, settle quickly (~0.4s)
+            # so control returns promptly to the agent while the visible window stays open.
+            auto_settle_enabled = stay_open_on_unlock
+            settle_window_s = (
+                min(0.4, self._handoff_unlock_settle_s)
+                if (reason != "verification" and capture.unlocked)
+                else self._handoff_unlock_settle_s
             )
             unlocked_since: float | None = None
             unlocked_url = ""
@@ -1017,7 +1024,7 @@ class CamoufoxManager:
                         if unlocked_since is None or capture.url != unlocked_url:
                             unlocked_since = now
                             unlocked_url = capture.url
-                        elif (now - unlocked_since) >= self._handoff_unlock_settle_s:
+                        elif (now - unlocked_since) >= settle_window_s:
                             capture.window_kept_open = True
                             break
                     else:

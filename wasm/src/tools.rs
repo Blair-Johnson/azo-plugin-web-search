@@ -653,9 +653,9 @@ pub fn apply_progress_item(
     if rt.stopping {
         return noop;
     }
-    let is_tracked =
-        rt.active_calls.iter().any(|c| c.op_id == op_id) || rt.detached_ops.contains_key(op_id);
-    if !is_tracked {
+    let is_foreground = rt.active_calls.iter().any(|c| c.op_id == op_id);
+    let is_detached = rt.detached_ops.contains_key(op_id);
+    if !is_foreground && !is_detached {
         return noop;
     }
 
@@ -684,22 +684,26 @@ pub fn apply_progress_item(
             } else {
                 (
                     format!(
-                        "Browser handoff opened for {domain} — interact in the visible Camoufox window (close the window to return to headless)."
+                        "Browser handoff opened for {domain} — visible Camoufox window stays open for collaboration (close anytime to return to headless)."
                     ),
-                    format!("Waiting for browser interaction ({domain})..."),
+                    format!("Opening visible browser window ({domain})..."),
                 )
             };
-            rt.active_handoff_ops.insert(
-                op_id.to_string(),
-                StatusEntry {
-                    label: status_label,
-                    style: String::from("yellow"),
-                },
-            );
+            // Only override the TUI spinner while this call is blocking the foreground turn;
+            // detached background ops must not hijack the status bar while the user chats.
+            if is_foreground {
+                rt.active_handoff_ops.insert(
+                    op_id.to_string(),
+                    StatusEntry {
+                        label: status_label,
+                        style: String::from("yellow"),
+                    },
+                );
+            }
             ProgressEffect {
                 notice: Some(notice_msg),
                 update_live_buffer: None,
-                mark_status_dirty: true,
+                mark_status_dirty: is_foreground,
             }
         }
         "handoff_resumed" => {
@@ -747,13 +751,15 @@ pub fn apply_progress_item(
         "download_progress" => {
             let rec = DownloadProgress::from_progress_item(item);
             let status_label = format_download_status_bar(&rec);
-            rt.active_download_ops.insert(
-                op_id.to_string(),
-                StatusEntry {
-                    label: status_label,
-                    style: String::from("cyan"),
-                },
-            );
+            if is_foreground {
+                rt.active_download_ops.insert(
+                    op_id.to_string(),
+                    StatusEntry {
+                        label: status_label,
+                        style: String::from("cyan"),
+                    },
+                );
+            }
             let detached_info = rt
                 .detached_ops
                 .get(op_id)
@@ -769,7 +775,7 @@ pub fn apply_progress_item(
             ProgressEffect {
                 notice: None,
                 update_live_buffer,
-                mark_status_dirty: true,
+                mark_status_dirty: is_foreground,
             }
         }
         _ => noop,
@@ -1740,6 +1746,8 @@ fn handle_timer_detach(timer_op_id: &str, frame: &JsonValue) {
     } else {
         Some(buffer_id.clone())
     };
+    let had_spinner = rt.active_handoff_ops.remove(&call.op_id).is_some()
+        || rt.active_download_ops.remove(&call.op_id).is_some();
     rt.detached_ops.insert(
         call.op_id.clone(),
         DetachedOp {
@@ -1751,6 +1759,9 @@ fn handle_timer_detach(timer_op_id: &str, frame: &JsonValue) {
         },
     );
     rt.save();
+    if had_spinner {
+        mark_status_dirty();
+    }
 
     // Do NOT cancel call.op_id; let sidecar op finish and deliver via interrupt!
     emit_tools_finished_text(

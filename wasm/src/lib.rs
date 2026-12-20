@@ -803,6 +803,24 @@ mod tests {
         let eff4 = apply_progress_item(&mut rt, "1:10", &dl_item);
         assert!(!eff4.mark_status_dirty);
         assert!(rt.active_download_ops.is_empty());
+
+        // Detached background ops must NOT hijack the TUI status bar spinner.
+        let mut rt2 = WebSearchRuntimeState::default();
+        rt2.detached_ops.insert(
+            String::from("1:42"),
+            DetachedOp {
+                tool_name: String::from("browser_act"),
+                args: parse_json_str(r#"{"action":"handoff"}"#).unwrap(),
+                invocation_id: String::from("web_1"),
+                buffer_id: String::new(),
+                inline_max_chars: 6000,
+            },
+        );
+        let eff_det = apply_progress_item(&mut rt2, "1:42", &handoff_item);
+        assert!(eff_det.notice.is_some());
+        assert!(!eff_det.mark_status_dirty);
+        assert!(rt2.active_handoff_ops.is_empty());
+        assert!(rt2.active_status().is_none());
     }
 
     #[test]
