@@ -1246,3 +1246,275 @@ def test_stale_aria_ref_fails_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     with pytest.raises(ValueError, match="not in the latest snapshot"):
         mgr.act(action="click", ref="e99")
     mgr.close(shutdown_actor=True)
+
+
+def test_snapshot_screenshot_and_aria_skip_content_use_bounded_options_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Screenshot & ARIA snapshots avoid kNoTimeout page.content(), pass caret='initial'+timeout, and retry once."""
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    content_calls = 0
+    screenshot_calls: list[dict[str, Any]] = []
+    aria_calls: list[dict[str, Any]] = []
+    wait_calls: list[tuple[str, int]] = []
+
+    class _SnapLocator:
+        def aria_snapshot(self, **kwargs: Any) -> str:
+            aria_calls.append(dict(kwargs))
+            if len(aria_calls) == 1:
+                raise TimeoutError("transient aria timeout")
+            return '- document:\n  - button "Seat A1"'
+
+        def inner_html(self, **kwargs: Any) -> str:
+            return "<head><title>Seats</title></head><body><main>Seat A1 available</main></body>"
+
+    class _SnapPage:
+        url = "https://tickets.fandango.com/mobileexpress/seatselection"
+
+        def goto(self, url: str, **_kwargs: Any) -> Any:
+            self.url = url
+
+            class _Resp:
+                status = 200
+
+            return _Resp()
+
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_load_state(self, state: str, *, timeout: int = 0) -> None:
+            wait_calls.append((state, timeout))
+
+        def wait_for_function(self, _expr: str, *, timeout: int = 0) -> Any:
+            del timeout
+            return None
+
+        def title(self) -> str:
+            return "Choose Seats | Fandango"
+
+        def content(self) -> str:
+            nonlocal content_calls
+            content_calls += 1
+            raise AssertionError("page.content() should not be called by screenshot/aria snapshots")
+
+        def screenshot(self, **kwargs: Any) -> bytes:
+            screenshot_calls.append(dict(kwargs))
+            if len(screenshot_calls) == 1:
+                raise TimeoutError("first screenshot timed out during animation/navigation")
+            return png_bytes
+
+        def locator(self, _sel: str) -> _SnapLocator:
+            return _SnapLocator()
+
+    page = _SnapPage()
+
+    class _CM:
+        def __enter__(self) -> Any:
+            class _Ctx:
+                pages = [page]
+
+                def new_page(self_inner) -> Any:
+                    return page
+
+            return _Ctx()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **_kw: _CM())
+    mgr._run_on_actor(lambda: mgr._open_context_locked(headless=True))
+
+    # Screenshot mode: does NOT touch page.content(), uses caret='initial' + bounded timeout, retries with animations='disabled'.
+    shot_res = mgr.snapshot(mode="screenshot")
+    assert content_calls == 0
+    assert shot_res["title"] == "Choose Seats | Fandango"
+    assert len(shot_res["attachments"]) == 1
+    assert len(screenshot_calls) == 2
+    assert screenshot_calls[0]["caret"] == "initial"
+    assert 0 < screenshot_calls[0]["timeout"] <= 20_000
+    assert "animations" not in screenshot_calls[0]
+    assert screenshot_calls[1]["caret"] == "initial"
+    assert screenshot_calls[1]["animations"] == "disabled"
+    assert wait_calls  # domcontentloaded settle ran before screenshot/retry
+
+    # ARIA mode: does NOT touch page.content(), uses bounded timeout, retries once on transient error.
+    aria_res = mgr.snapshot(mode="aria")
+    assert content_calls == 0
+    assert len(aria_calls) == 2
+    assert 0 < aria_calls[0]["timeout"] <= 25_000
+    assert '[ref=e1]' in aria_res["content"]
+
+    # Markdown mode: uses bounded :root inner_html without falling back to kNoTimeout page.content().
+    md_res = mgr.snapshot(mode="markdown")
+    assert content_calls == 0
+    assert "Seat A1 available" in md_res["content"]
+
+    mgr.close(shutdown_actor=True)
+
+
+def test_actor_skips_cancelled_queued_ops_and_recovers_from_wedged_op(tmp_path: Path) -> None:
+    """Cancelled queued ops must not poison the actor queue; a stuck op triggers async abort + cleanup."""
+    mgr = CamoufoxManager(tmp_path / "profile")
+    mgr._cancel_grace_s = 0.05
+
+    gate = threading.Event()
+    op1_started = threading.Event()
+    op2_ran = threading.Event()
+    abort_called = threading.Event()
+
+    def _fake_abort() -> None:
+        abort_called.set()
+        with mgr._proc_lock:
+            mgr._wedged_aborted = True
+        gate.set()
+
+    mgr._abort_wedged_browser_async = _fake_abort  # type: ignore[method-assign]
+
+    # 1. Start a wedged op on the actor thread.
+    cancel1 = threading.Event()
+    err1: list[BaseException] = []
+
+    def _run1() -> None:
+        try:
+            def _hang() -> str:
+                op1_started.set()
+                gate.wait(timeout=5.0)
+                raise RuntimeError("driver terminated")
+
+            mgr._run_on_actor(_hang, cancel_event=cancel1)
+        except BaseException as exc:
+            err1.append(exc)
+
+    t1 = threading.Thread(target=_run1)
+    t1.start()
+    assert op1_started.wait(timeout=2.0)
+
+    # 2. Enqueue op2 behind op1, then cancel op2 while still queued -> caller returns fast & actor skips it!
+    cancel2 = threading.Event()
+    err2: list[BaseException] = []
+
+    def _run2() -> None:
+        try:
+            mgr._run_on_actor(lambda: (op2_ran.set(), "bad")[1], cancel_event=cancel2)
+        except BaseException as exc:
+            err2.append(exc)
+
+    t2 = threading.Thread(target=_run2)
+    t2.start()
+    # Wait briefly for op2 to enqueue, then cancel it.
+    cancel2.set()
+    t2.join(timeout=2.0)
+    assert not t2.is_alive()
+    assert err2 and "cancelled" in str(err2[0]).lower()
+
+    # 3. Now cancel the wedged op1 -> grace timer triggers _abort_wedged_browser_async(), unblocking actor!
+    cancel1.set()
+    t1.join(timeout=3.0)
+    assert not t1.is_alive()
+    assert abort_called.is_set()
+    assert not op2_ran.is_set()  # Queued cancelled op2 was skipped cleanly!
+
+    # 4. Subsequent op runs normally on the recovered actor thread!
+    assert mgr._run_on_actor(lambda: "recovered") == "recovered"
+    mgr.close(shutdown_actor=True)
+
+
+def test_headed_launch_strips_window_screen_xy_and_sanitizes_xulstore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Headed handoff strips Camoufox window.screenX/screenY (preserving all other fingerprint keys) and xulstore pos."""
+    from azo_web_search.browser import _sanitize_xulstore_window_position, _strip_window_position_from_env
+
+    # Multi-chunk CAMOU_CONFIG_* roundtrip.
+    cfg = {
+        "screen.width": 1920,
+        "screen.height": 1080,
+        "window.outerWidth": 1280,
+        "window.outerHeight": 860,
+        "window.screenX": 320,
+        "window.screenY": 110,
+        "navigator.userAgent": "Mozilla/5.0",
+    }
+    raw = json.dumps(cfg)
+    mid = len(raw) // 2
+    env = {"CAMOU_CONFIG_1": raw[:mid], "CAMOU_CONFIG_2": raw[mid:], "OTHER_VAR": "keep"}
+    stripped = _strip_window_position_from_env(env)
+    assert stripped["OTHER_VAR"] == "keep"
+    rebuilt = json.loads(
+        "".join(v for _, v in sorted((int(k.rsplit("_", 1)[1]), v) for k, v in stripped.items() if k.startswith("CAMOU_CONFIG_")))
+    )
+    assert "window.screenX" not in rebuilt
+    assert "window.screenY" not in rebuilt
+    assert rebuilt["window.outerWidth"] == 1280
+    assert rebuilt["window.outerHeight"] == 860
+    assert rebuilt["navigator.userAgent"] == "Mozilla/5.0"
+
+    # xulstore.json sanitization removes only screenX/screenY while keeping size and other keys.
+    prof = tmp_path / "firefox-profile"
+    prof.mkdir(parents=True)
+    xul = prof / "xulstore.json"
+    xul.write_text(
+        json.dumps({
+            "chrome://browser/content/browser.xhtml": {
+                "main-window": {"width": "1280", "height": "860", "screenX": "320", "screenY": "110", "sizemode": "normal"},
+                "sidebar-title": {"value": ""},
+            }
+        }),
+        encoding="utf-8",
+    )
+    _sanitize_xulstore_window_position(prof)
+    updated = json.loads(xul.read_text(encoding="utf-8"))
+    mw = updated["chrome://browser/content/browser.xhtml"]["main-window"]
+    assert "screenX" not in mw and "screenY" not in mw
+    assert mw["width"] == "1280" and mw["height"] == "860" and mw["sizemode"] == "normal"
+
+    # Integration with CamoufoxManager: headless keeps screenX/screenY, headed strips them.
+    camoufox_calls: list[dict[str, Any]] = []
+
+    def _fake_launch_options(**kwargs: Any) -> dict[str, Any]:
+        return {
+            "executable_path": "/fake/camoufox",
+            "args": [],
+            "env": {"CAMOU_CONFIG_1": json.dumps(cfg)},
+            "firefox_user_prefs": {},
+            "headless": kwargs.get("headless"),
+        }
+
+    class _DummyCM:
+        def __init__(self, **kwargs: Any) -> None:
+            camoufox_calls.append(dict(kwargs))
+            self._page = _FakePage(headless=bool(kwargs["from_options"]["headless"]), unlocked_flag=[True])
+
+        def __enter__(self) -> Any:
+            page = self._page
+
+            class _Ctx:
+                pages = [page]
+
+                def new_page(self_inner) -> Any:
+                    return page
+
+            return _Ctx()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    import camoufox.sync_api as cf_sync
+    import camoufox.utils as cf_utils
+
+    monkeypatch.setattr(cf_utils, "launch_options", _fake_launch_options)
+    monkeypatch.setattr(cf_utils, "has_display", lambda _env: False)
+    monkeypatch.setattr(cf_sync, "Camoufox", _DummyCM)
+
+    mgr = CamoufoxManager(tmp_path / "profile2")
+    mgr._run_on_actor(lambda: mgr._open_context_locked(headless=True))
+    mgr._run_on_actor(lambda: mgr._open_context_locked(headless=False, initial_url="https://example.com/gate"))
+    mgr.close(shutdown_actor=True)
+
+    headless_cfg = json.loads(camoufox_calls[0]["from_options"]["env"]["CAMOU_CONFIG_1"])
+    headed_cfg = json.loads(camoufox_calls[1]["from_options"]["env"]["CAMOU_CONFIG_1"])
+    assert headless_cfg["window.screenX"] == 320 and headless_cfg["window.screenY"] == 110
+    assert "window.screenX" not in headed_cfg and "window.screenY" not in headed_cfg
+    assert headed_cfg["navigator.userAgent"] == headless_cfg["navigator.userAgent"]
+    assert headed_cfg["window.outerWidth"] == headless_cfg["window.outerWidth"]

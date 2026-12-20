@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import signal
 import sys
 import tempfile
 import threading
@@ -84,6 +85,16 @@ _INTERACTIVE_ROLES: frozenset[str] = frozenset({
 })
 _ARIA_PREFIX_RE = re.compile(r"^(\s*-\s+)(.*)$")
 _ARIA_NODE_RE = re.compile(r'^([a-zA-Z]+)(?:\s+"((?:\\.|[^"\\])*)")?(.*)$')
+_CAMOU_CONFIG_KEY_RE = re.compile(r"^CAMOU_CONFIG_(\d+)$")
+
+_NAV_SETTLE_TIMEOUT_MS = 3_000
+_TITLE_PROBE_TIMEOUT_MS = 2_000
+_HTML_TIMEOUT_MS = 15_000
+_ARIA_TIMEOUT_MS = 20_000
+_ARIA_RETRY_TIMEOUT_MS = 10_000
+_SCREENSHOT_TIMEOUT_MS = 15_000
+_SCREENSHOT_RETRY_TIMEOUT_MS = 15_000
+_ACTOR_CANCEL_GRACE_S = 2.5
 
 
 class HandoffUnavailableError(RuntimeError):
@@ -249,6 +260,98 @@ def _resolve_default_dl_dir(default_download_dir: str, fallback: Path, cwd: str)
     return str(base / p)
 
 
+def _strip_window_position_from_env(env: dict[str, Any]) -> dict[str, Any]:
+    """Return an env copy with window.screenX/screenY removed from chunked CAMOU_CONFIG_* vars.
+
+    Camoufox/Camoucat moves headed windows to (window.screenX, window.screenY) and pins them
+    there for 5s on startup; on multi-monitor Linux desktops where a secondary display is offset
+    below y=0, generated coordinates near (0..640, 0..300) land in an off-screen dead zone and
+    clip the title bar. Leaving those keys unset lets the window manager place the window cleanly
+    on the active monitor while preserving every other fingerprint attribute.
+    """
+    chunks: list[tuple[int, str]] = []
+    config_keys: list[str] = []
+    for k, v in env.items():
+        m = _CAMOU_CONFIG_KEY_RE.match(str(k))
+        if m and isinstance(v, str):
+            chunks.append((int(m.group(1)), v))
+            config_keys.append(k)
+    if not chunks:
+        return dict(env)
+
+    raw = "".join(val for _, val in sorted(chunks))
+    try:
+        cfg = json.loads(raw)
+    except Exception:
+        return dict(env)
+    if not isinstance(cfg, dict):
+        return dict(env)
+
+    removed = False
+    for key in ("window.screenX", "window.screenY"):
+        if key in cfg:
+            cfg.pop(key, None)
+            removed = True
+    if not removed:
+        return dict(env)
+
+    out = {k: v for k, v in env.items() if k not in config_keys}
+    encoded = json.dumps(cfg, separators=(",", ":"))
+    chunk_size = 2047 if sys.platform.startswith("win") else 32767
+    for idx, start in enumerate(range(0, len(encoded), chunk_size), start=1):
+        out[f"CAMOU_CONFIG_{idx}"] = encoded[start : start + chunk_size]
+    return out
+
+
+def _sanitize_xulstore_window_position(user_data_dir: Path) -> None:
+    """Clear persisted main-window screenX/screenY in Firefox's xulstore.json before headed launch."""
+    xulstore = user_data_dir / "xulstore.json"
+    if not xulstore.is_file():
+        return
+    try:
+        data = json.loads(xulstore.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        browser_doc = data.get("chrome://browser/content/browser.xhtml")
+        if not isinstance(browser_doc, dict):
+            return
+        main_win = browser_doc.get("main-window")
+        if not isinstance(main_win, dict):
+            return
+        changed = False
+        for key in ("screenX", "screenY"):
+            if key in main_win:
+                main_win.pop(key, None)
+                changed = True
+        if changed:
+            _atomic_write_json(xulstore, data)
+    except Exception:
+        pass
+
+
+def _extract_driver_pid(context: Any) -> int | None:
+    """Best-effort lookup of the Playwright Node driver PID backing ``context``."""
+    try:
+        impl = getattr(context, "_impl_obj", None)
+        conn = getattr(impl, "_connection", None)
+        tr = getattr(conn, "_transport", None)
+        proc = getattr(tr, "_proc", None)
+        pid = getattr(proc, "pid", None)
+        return int(pid) if isinstance(pid, int) and pid > 0 else None
+    except Exception:
+        return None
+
+
+@dataclass
+class _ActorWorkItem:
+    fn: Callable[[], Any] | None
+    cancel_event: threading.Event | None
+    started: threading.Event
+    done: threading.Event
+    ok: bool = False
+    payload: Any = None
+
+
 class CamoufoxManager:
     """Single-user persistent Camoufox controller with headless<->headed handoff."""
 
@@ -280,13 +383,24 @@ class CamoufoxManager:
 
         # Playwright's sync API is thread-affine: every browser lifecycle and
         # page call executes on this dedicated actor thread.
-        self._work_q: queue.Queue[tuple[Callable[[], Any] | None, list[Any], threading.Event]] = queue.Queue()
+        self._work_q: queue.Queue[_ActorWorkItem] = queue.Queue()
         self._actor_thread: threading.Thread | None = None
         self._actor_lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._driver_pid: int | None = None
+        self._wedged_aborted: bool = False
+        self._cancel_grace_s: float = _ACTOR_CANCEL_GRACE_S
 
-    def _run_on_actor(self, fn: Callable[[], Any]) -> Any:
+    def _run_on_actor(
+        self,
+        fn: Callable[[], Any],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Any:
         if self._actor_thread is not None and threading.current_thread() is self._actor_thread:
             return fn()
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Browser operation cancelled.")
         with self._actor_lock:
             if self._actor_thread is None or not self._actor_thread.is_alive():
                 self._actor_thread = threading.Thread(
@@ -295,6 +409,7 @@ class CamoufoxManager:
                     daemon=True,
                 )
                 self._actor_thread.start()
+
         def _wrapped() -> Any:
             with self._lock:
                 self._active_ops += 1
@@ -305,29 +420,89 @@ class CamoufoxManager:
                     self._active_ops = max(0, self._active_ops - 1)
                     self._last_used = time.monotonic()
 
-        box: list[Any] = []
-        done = threading.Event()
-        self._work_q.put((_wrapped, box, done))
-        done.wait()
-        ok, payload = box[0]
-        if not ok:
-            raise payload
-        return payload
+        item = _ActorWorkItem(
+            fn=_wrapped,
+            cancel_event=cancel_event,
+            started=threading.Event(),
+            done=threading.Event(),
+        )
+        self._work_q.put(item)
+
+        cancel_seen_at: float | None = None
+        aborted_browser = False
+        while not item.done.wait(timeout=0.1):
+            if cancel_event is not None and cancel_event.is_set():
+                if not item.started.is_set():
+                    raise RuntimeError("Browser operation cancelled.")
+                if cancel_seen_at is None:
+                    cancel_seen_at = time.monotonic()
+                elif not aborted_browser and (time.monotonic() - cancel_seen_at) >= self._cancel_grace_s:
+                    aborted_browser = True
+                    self._abort_wedged_browser_async()
+                elif aborted_browser and (time.monotonic() - cancel_seen_at) >= (self._cancel_grace_s + 3.0):
+                    raise RuntimeError("Browser operation cancelled after browser stall.")
+
+        if not item.ok:
+            raise item.payload
+        return item.payload
+
+    def _abort_wedged_browser_async(self) -> None:
+        """Terminate a wedged Playwright driver process from outside the actor thread to unblock it."""
+        with self._proc_lock:
+            pid = self._driver_pid
+            self._wedged_aborted = True
+        if pid is None:
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except Exception:
+                return
+            time.sleep(0.05)
+        if hasattr(signal, "SIGKILL"):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
 
     def _actor_loop(self) -> None:
         while True:
-            fn, box, done = self._work_q.get()
-            if fn is None:
-                box.append((True, None))
-                done.set()
+            item = self._work_q.get()
+            if item.fn is None:
+                item.ok = True
+                item.payload = None
+                item.done.set()
                 return
+            if item.cancel_event is not None and item.cancel_event.is_set():
+                item.ok = False
+                item.payload = RuntimeError("Browser operation cancelled.")
+                item.done.set()
+                continue
+            item.started.set()
             try:
-                res = fn()
-                box.append((True, res))
+                res = item.fn()
+                item.ok = True
+                item.payload = res
             except BaseException as exc:
-                box.append((False, exc))
+                item.ok = False
+                item.payload = exc
             finally:
-                done.set()
+                with self._proc_lock:
+                    was_aborted = self._wedged_aborted
+                    self._wedged_aborted = False
+                if was_aborted:
+                    with self._lock:
+                        self._close_locked()
+                item.done.set()
 
     # ------------------------------------------------------------------
     # Persistent profile metadata (pinned fingerprint & preferred domains)
@@ -424,6 +599,9 @@ class CamoufoxManager:
         self.user_data_dir.mkdir(parents=True, exist_ok=True)
         fp_opts = self._load_or_create_fingerprint_options()
 
+        if not headless:
+            _sanitize_xulstore_window_position(self.user_data_dir)
+
         if self._launcher is not None:
             launch_kwargs = dict(fp_opts)
             if isinstance(launch_kwargs.get("window"), list) and len(launch_kwargs["window"]) == 2:
@@ -438,11 +616,20 @@ class CamoufoxManager:
         else:
             from camoufox.sync_api import Camoufox
 
+            # Prevent Playwright's screenshotter from blocking indefinitely on document.fonts.ready
+            # on pages with slow, blocked, or dynamically reloading web fonts.
+            os.environ.setdefault("PW_TEST_SCREENSHOT_NO_FONTS_READY", "1")
             base_opts = self._build_base_launch_options_locked(fp_opts)
             run_opts = dict(base_opts)
             run_opts["headless"] = bool(headless)
             run_opts["user_data_dir"] = str(self.user_data_dir)
             run_opts["accept_downloads"] = True
+            if isinstance(base_opts.get("env"), dict):
+                run_opts["env"] = (
+                    dict(base_opts["env"])
+                    if headless
+                    else _strip_window_position_from_env(base_opts["env"])
+                )
             base_args = list(base_opts.get("args") or [])
             if initial_url and not headless:
                 # Open the target URL directly with zero probe browser and no about:blank flash.
@@ -453,6 +640,8 @@ class CamoufoxManager:
             cm = Camoufox(from_options=run_opts, persistent_context=True)
 
         context = cm.__enter__()
+        with self._proc_lock:
+            self._driver_pid = _extract_driver_pid(context)
         if callable(getattr(context, "route", None)):
             try:
                 context.route("**/*", self._route_guard_locked)
@@ -500,6 +689,8 @@ class CamoufoxManager:
         self._context = None
         self._page = None
         self._refs = {}
+        with self._proc_lock:
+            self._driver_pid = None
         if cm is not None:
             try:
                 cm.__exit__(None, None, None)
@@ -520,10 +711,14 @@ class CamoufoxManager:
             return _do()
         msg = str(self._run_on_actor(_do))
         if shutdown_actor:
-            box: list[Any] = []
-            done = threading.Event()
-            self._work_q.put((None, box, done))
-            done.wait(timeout=2.0)
+            stop_item = _ActorWorkItem(
+                fn=None,
+                cancel_event=None,
+                started=threading.Event(),
+                done=threading.Event(),
+            )
+            self._work_q.put(stop_item)
+            stop_item.done.wait(timeout=2.0)
             with self._actor_lock:
                 if self._actor_thread is actor:
                     self._actor_thread = None
@@ -728,19 +923,130 @@ class CamoufoxManager:
     # High-level Operations
     # ------------------------------------------------------------------
 
-    def _capture_aria_locked(self, page: Any) -> str:
-        raw = page.locator("body").aria_snapshot()
+    def _wait_dom_ready_best_effort(self, page: Any, *, timeout_ms: int = _NAV_SETTLE_TIMEOUT_MS) -> None:
+        """Wait briefly for any in-flight navigation to reach domcontentloaded (0ms if already loaded)."""
+        if callable(getattr(page, "wait_for_load_state", None)):
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+            except Exception:
+                pass
+
+    def _probe_page_responsive_locked(self, page: Any, *, timeout_ms: int = _TITLE_PROBE_TIMEOUT_MS) -> bool:
+        """Bounded liveness check before calling Playwright getters that use kNoTimeout."""
+        wait_fn = getattr(page, "wait_for_function", None)
+        if not callable(wait_fn):
+            return True
+        try:
+            handle = wait_fn("() => true", timeout=timeout_ms)
+            if handle is not None and callable(getattr(handle, "dispose", None)):
+                try:
+                    handle.dispose()
+                except Exception:
+                    pass
+            return True
+        except Exception:
+            return False
+
+    def _read_page_url_and_title_locked(self, page: Any) -> tuple[str, str]:
+        """Read URL and title without fetching full HTML or risking an unbounded kNoTimeout hang."""
+        final_url = str(getattr(page, "url", "") or "")
+        title = ""
+        if self._probe_page_responsive_locked(page, timeout_ms=_TITLE_PROBE_TIMEOUT_MS):
+            try:
+                title = str(page.title() or "")
+            except Exception:
+                title = ""
+        return final_url, title
+
+    def _read_page_html_locked(self, page: Any) -> str:
+        """Read document HTML with a bounded timeout, retrying once if mid-navigation."""
+        for attempt in range(2):
+            loc_fn = getattr(page, "locator", None)
+            if callable(loc_fn):
+                try:
+                    root_loc = loc_fn(":root")
+                    inner_fn = getattr(root_loc, "inner_html", None)
+                    if callable(inner_fn):
+                        inner = str(inner_fn(timeout=_HTML_TIMEOUT_MS) or "")
+                        return f"<html>{inner}</html>"
+                except TypeError:
+                    pass
+                except Exception:
+                    if attempt == 0:
+                        self._wait_dom_ready_best_effort(page)
+                        continue
+            # Fallback for non-Playwright test fakes or documents without :root inner_html.
+            if self._probe_page_responsive_locked(page, timeout_ms=_TITLE_PROBE_TIMEOUT_MS):
+                try:
+                    return str(page.content() or "")
+                except Exception:
+                    if attempt == 0:
+                        self._wait_dom_ready_best_effort(page)
+                        continue
+                    raise
+            if attempt == 0:
+                self._wait_dom_ready_best_effort(page)
+                continue
+            raise TimeoutError("Timed out reading page HTML because the page remained unresponsive.")
+        return ""
+
+    def _capture_aria_locked(
+        self,
+        page: Any,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        def _call(timeout_ms: int) -> str:
+            loc = page.locator("body")
+            try:
+                return str(loc.aria_snapshot(timeout=timeout_ms) or "")
+            except TypeError:
+                return str(loc.aria_snapshot() or "")
+
+        try:
+            raw = _call(_ARIA_TIMEOUT_MS)
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Browser operation cancelled.")
+            self._wait_dom_ready_best_effort(page)
+            raw = _call(_ARIA_RETRY_TIMEOUT_MS)
         annotated, refs = annotate_aria_snapshot(raw)
         self._refs = refs
         return annotated
 
-    def _read_page_state_locked(self, page: Any) -> tuple[str, str, str, str]:
-        final_url = str(getattr(page, "url", "") or "")
+    def _capture_screenshot_locked(
+        self,
+        page: Any,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> bytes:
+        """Capture a viewport PNG with bounded timeouts, skipping caret DOM walks, and one retry."""
+        self._wait_dom_ready_best_effort(page)
+
+        def _call(*, timeout_ms: int, disable_animations: bool) -> bytes:
+            kwargs: dict[str, Any] = {
+                "type": "png",
+                "timeout": timeout_ms,
+                "caret": "initial",
+            }
+            if disable_animations:
+                kwargs["animations"] = "disabled"
+            try:
+                return bytes(page.screenshot(**kwargs))
+            except TypeError:
+                return bytes(page.screenshot(type="png"))
+
         try:
-            title = str(page.title() or "")
+            return _call(timeout_ms=_SCREENSHOT_TIMEOUT_MS, disable_animations=False)
         except Exception:
-            title = ""
-        html = str(page.content() or "")
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Browser operation cancelled.")
+            self._wait_dom_ready_best_effort(page)
+            return _call(timeout_ms=_SCREENSHOT_RETRY_TIMEOUT_MS, disable_animations=True)
+
+    def _read_page_state_locked(self, page: Any) -> tuple[str, str, str, str]:
+        final_url, title = self._read_page_url_and_title_locked(page)
+        html = self._read_page_html_locked(page)
         markdown = extract_markdown(html, url=final_url)
         return final_url, title, html, markdown
 
@@ -760,7 +1066,8 @@ class CamoufoxManager:
                 auto_handoff=auto_handoff,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
-            )
+            ),
+            cancel_event=cancel_event,
         )
 
     def _fetch_page_impl(
@@ -960,7 +1267,8 @@ class CamoufoxManager:
                 auto_handoff=auto_handoff,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
-            )
+            ),
+            cancel_event=cancel_event,
         )
 
     def _open_url_impl(
@@ -1079,18 +1387,31 @@ class CamoufoxManager:
                 "blocked": False,
             }
 
-    def snapshot(self, *, mode: str = "aria") -> dict[str, Any]:
-        return self._run_on_actor(lambda: self._snapshot_impl(mode=mode))
+    def snapshot(
+        self,
+        *,
+        mode: str = "aria",
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        return self._run_on_actor(
+            lambda: self._snapshot_impl(mode=mode, cancel_event=cancel_event),
+            cancel_event=cancel_event,
+        )
 
-    def _snapshot_impl(self, *, mode: str = "aria") -> dict[str, Any]:
+    def _snapshot_impl(
+        self,
+        *,
+        mode: str = "aria",
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if self._page is None or (callable(getattr(self._page, "is_closed", None)) and self._page.is_closed()):
                 raise RuntimeError("No browser page is open; call browser_open(url) first.")
             page = self._page
             self._last_used = time.monotonic()
-            final_url, title, _html, markdown = self._read_page_state_locked(page)
             if mode == "screenshot":
-                png_bytes = bytes(page.screenshot(type="png"))
+                png_bytes = self._capture_screenshot_locked(page, cancel_event=cancel_event)
+                final_url, title = self._read_page_url_and_title_locked(page)
                 return {
                     "url": final_url,
                     "title": title,
@@ -1105,9 +1426,12 @@ class CamoufoxManager:
                     ],
                 }
             if mode == "markdown":
-                content = markdown
-            else:
-                content = self._capture_aria_locked(page)
+                self._wait_dom_ready_best_effort(page)
+                final_url, title, _html, markdown = self._read_page_state_locked(page)
+                return {"url": final_url, "title": title, "content": markdown, "attachments": []}
+            self._wait_dom_ready_best_effort(page)
+            content = self._capture_aria_locked(page, cancel_event=cancel_event)
+            final_url, title = self._read_page_url_and_title_locked(page)
             return {"url": final_url, "title": title, "content": content, "attachments": []}
 
     def _resolve_locator_locked(self, page: Any, ref: str) -> Any:
@@ -1168,7 +1492,8 @@ class CamoufoxManager:
                 auto_handoff=auto_handoff,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
-            )
+            ),
+            cancel_event=cancel_event,
         )
 
     def _act_impl(
@@ -1534,7 +1859,8 @@ class CamoufoxManager:
                 http_fetcher=http_fetcher,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
-            )
+            ),
+            cancel_event=cancel_event,
         )
 
     def _download_url_impl(

@@ -221,7 +221,10 @@ class SidecarService:
             )
 
         if method == "browser_snapshot":
-            return self.browser.snapshot(mode=str(params.get("mode") or "aria"))
+            return self.browser.snapshot(
+                mode=str(params.get("mode") or "aria"),
+                cancel_event=cancel_event,
+            )
 
         if method == "browser_act":
             return self.browser.act(
