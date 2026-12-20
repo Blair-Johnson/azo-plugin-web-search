@@ -46,11 +46,11 @@ All settings are adjustable in `azo`'s `/config` Plugins panel (`persist_global:
 ## Development & Tests
 
 ```bash
-# Build web_search.wasm
+# Build web_search.wasm (auto-discovers local azo-plugin-sdk)
 ./build.sh
 
 # Rust WASM plugin unit tests
-cargo test
+cargo test --config "$(azo-plugin sdk-path --cargo-config)"
 
 # Python sidecar + IPC driver unit tests (offline, mocked network/browser)
 pixi run test

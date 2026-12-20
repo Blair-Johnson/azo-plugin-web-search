@@ -61,9 +61,17 @@ def _is_camoufox_installed() -> bool:
         return False
 
 
+def _ensure_fpgen_model() -> None:
+    try:
+        from camoucore.fpgen_model import ensure_fpgen_model
+    except ModuleNotFoundError:
+        from camoufox.fpgen_model import ensure_fpgen_model
+
+    ensure_fpgen_model()
+
+
 def _install_pinned_direct() -> None:
     from camoufox.browser_pin import load_pin
-    from camoufox.fpgen_model import ensure_fpgen_model
     from camoufox.multiversion import install_versioned
     from camoufox.pkgman import (
         OS_NAME,
@@ -72,7 +80,7 @@ def _install_pinned_direct() -> None:
         ensure_browser_profile_dir,
     )
 
-    ensure_fpgen_model()
+    _ensure_fpgen_model()
     pin = load_pin()
     if pin is None:
         raise RuntimeError(
@@ -111,9 +119,7 @@ def _install_pinned_direct() -> None:
 
 
 def main() -> int:
-    from camoufox.fpgen_model import ensure_fpgen_model
-
-    ensure_fpgen_model()
+    _ensure_fpgen_model()
     if _is_camoufox_installed():
         print("Camoufox browser binary is already installed.")
         _warn_missing_linux_libs()
