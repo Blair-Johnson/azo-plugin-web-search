@@ -1,0 +1,45 @@
+[plugin]
+slug = "azo-plugin-web-search"
+name = "azo-plugin-web-search"
+version = "0.2.0"
+description = "Local web search (ddgs + optional SearXNG), fast stealth HTTP fetch (curl_cffi), and interactive Camoufox browser with headed handoff"
+default_policy = "enabled"
+default_modes = ["default"]
+wasm = "web_search.wasm"
+
+[plugin.drivers.web]
+command = ["./scripts/run-driver.sh"]
+effects = [
+  "web_search.search",
+  "web_search.fetch",
+  "web_search.browser_open",
+  "web_search.browser_snapshot",
+  "web_search.browser_act",
+  "web_search.browser_close",
+]
+posts = []
+
+[plugin.custom_effects."web_search.search"]
+survivable = false
+
+[plugin.custom_effects."web_search.fetch"]
+survivable = false
+
+[plugin.custom_effects."web_search.browser_open"]
+survivable = false
+
+[plugin.custom_effects."web_search.browser_snapshot"]
+survivable = false
+
+[plugin.custom_effects."web_search.browser_act"]
+survivable = false
+
+[plugin.custom_effects."web_search.browser_close"]
+survivable = false
+
+[build]
+wasm_package = "web_search_wasm"
+wasm_artifact = "web_search_wasm.wasm"
+
+[setup]
+pixi_task = "install"
