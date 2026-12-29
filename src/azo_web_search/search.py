@@ -5,16 +5,34 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import inspect
 import json
 import logging
+import random
 import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from azo_web_search.security import canonicalize_url
+
+
+def _is_valid_http_url(url: str) -> bool:
+    """Return True iff *url* is an absolute http(s) URL with a valid host and port."""
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if not parsed.hostname:
+            return False
+        _ = parsed.port
+    except ValueError:
+        return False
+    return True
 
 _DDGS_TIME_RANGE: dict[str, str] = {
     "day": "d",
@@ -89,6 +107,48 @@ class CircuitBreaker:
 _DDGS_LOG_LOCK = threading.Lock()
 _DDGS_LOG_ACTIVE = 0
 _DDGS_LOG_SAVED_LEVEL = logging.NOTSET
+_DDGS_DEFAULT_MAX_CONCURRENCY = 3
+_DDGS_SHARED_SEM = threading.BoundedSemaphore(_DDGS_DEFAULT_MAX_CONCURRENCY)
+_DDGS_TWO_STEP_ENGINES = frozenset({"startpage"})
+
+
+def _available_ddgs_engines(category: str) -> set[str] | None:
+    """Inspect installed ddgs engine registry for *category*, or None if unavailable."""
+    try:
+        from ddgs.engines import ENGINES
+
+        bucket = ENGINES.get(category)
+        if isinstance(bucket, dict) and bucket:
+            return {str(k).strip().lower() for k in bucket}
+    except Exception:
+        pass
+    return None
+
+
+def _build_ddgs_tiers(topic: str) -> list[tuple[str, ...]]:
+    """Return disjoint <=2-engine backend tiers valid for the installed ddgs registry."""
+    if topic == "news":
+        category = "news"
+        desired: list[tuple[str, ...]] = [("bing", "yahoo"), ("duckduckgo",)]
+    else:
+        category = "text"
+        desired = [("brave", "yahoo"), ("startpage", "duckduckgo"), ("mojeek",)]
+
+    available = _available_ddgs_engines(category)
+    if available is None:
+        return desired
+
+    tiers: list[tuple[str, ...]] = []
+    used: set[str] = set()
+    for group in desired:
+        picked = tuple(e for e in group if e in available and e not in used)
+        if picked:
+            tiers.append(picked)
+            used.update(picked)
+
+    if not tiers:
+        return [("auto",)]
+    return tiers
 
 
 class _DDGSErrorCapture(logging.Handler):
@@ -113,68 +173,31 @@ class DDGSBackend:
 
     name = "ddgs"
 
-    def search(
+    def __init__(
         self,
-        query: str,
         *,
-        max_results: int = 8,
-        topic: str = "general",
-        time_range: str = "",
-        timeout: float = 15.0,
-        warnings: list[str] | None = None,
-    ) -> list[SearchHit]:
-        from ddgs import DDGS
+        max_concurrency: int | None = None,
+        semaphore: threading.BoundedSemaphore | None = None,
+    ) -> None:
+        if semaphore is not None:
+            self._semaphore = semaphore
+        elif max_concurrency is not None:
+            self._semaphore = threading.BoundedSemaphore(max(1, int(max_concurrency)))
+        else:
+            self._semaphore = _DDGS_SHARED_SEM
 
-        global _DDGS_LOG_ACTIVE, _DDGS_LOG_SAVED_LEVEL
-
-        timelimit = _DDGS_TIME_RANGE.get(time_range)
-        ddgs_logger = logging.getLogger("ddgs")
-        capture = _DDGSErrorCapture(threading.get_ident())
-        with _DDGS_LOG_LOCK:
-            if _DDGS_LOG_ACTIVE == 0:
-                _DDGS_LOG_SAVED_LEVEL = ddgs_logger.level
-                if _DDGS_LOG_SAVED_LEVEL == logging.NOTSET or _DDGS_LOG_SAVED_LEVEL > logging.INFO:
-                    ddgs_logger.setLevel(logging.INFO)
-            _DDGS_LOG_ACTIVE += 1
-            ddgs_logger.addHandler(capture)
-
-        def _query(backend: str) -> list[dict[str, Any]]:
-            try:
-                with DDGS(timeout=int(max(5, timeout))) as client:
-                    if topic == "news":
-                        return list(client.news(query, max_results=max_results, timelimit=timelimit, backend=backend) or [])
-                    return list(client.text(query, max_results=max_results, timelimit=timelimit, backend=backend) or [])
-            except Exception as exc:
-                if "no results found" in str(exc).strip().lower():
-                    return []
-                raise
-
-        try:
-            raw = _query("auto")
-            if not raw:
-                # Retry once across a broader explicit backend mix when auto's initial subset returned empty.
-                fallback_backends = "bing,duckduckgo,yahoo" if topic == "news" else "brave,yahoo,bing,duckduckgo,google"
-                try:
-                    raw = _query(fallback_backends)
-                except Exception as exc:
-                    if warnings is not None:
-                        warnings.append(f"ddgs retry failed: {exc}")
-        finally:
-            with _DDGS_LOG_LOCK:
-                ddgs_logger.removeHandler(capture)
-                _DDGS_LOG_ACTIVE = max(0, _DDGS_LOG_ACTIVE - 1)
-                if _DDGS_LOG_ACTIVE == 0:
-                    ddgs_logger.setLevel(_DDGS_LOG_SAVED_LEVEL)
-
-        if not raw and warnings is not None and capture.messages:
-            warnings.append("Upstream search engines reported errors/throttling: " + "; ".join(capture.messages[:3]))
-
+    @staticmethod
+    def _parse_hits(raw: list[dict[str, Any]] | None) -> tuple[list[SearchHit], int]:
         hits: list[SearchHit] = []
+        dropped = 0
         for item in raw or []:
             if not isinstance(item, dict):
                 continue
             url = str(item.get("href") or item.get("url") or "").strip()
             if not url:
+                continue
+            if not _is_valid_http_url(url):
+                dropped += 1
                 continue
             hits.append(
                 SearchHit(
@@ -185,7 +208,153 @@ class DDGSBackend:
                     published=str(item.get("date") or "").strip(),
                 )
             )
-        return hits
+        return hits, dropped
+
+    def _acquire_permit(
+        self,
+        deadline: float,
+        cancel_event: threading.Event | None,
+    ) -> None:
+        contended = False
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Search cancelled.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("ddgs timed out waiting for concurrency permit.")
+            if self._semaphore.acquire(timeout=min(0.1, remaining)):
+                if contended:
+                    # Brief jitter after contention so bursts don't hammer upstream in lockstep.
+                    jitter = random.uniform(0.05, 0.15)
+                    if cancel_event is not None:
+                        if cancel_event.wait(jitter):
+                            self._semaphore.release()
+                            raise RuntimeError("Search cancelled.")
+                    else:
+                        time.sleep(jitter)
+                return
+            contended = True
+
+    def search(
+        self,
+        query: str,
+        *,
+        max_results: int = 8,
+        topic: str = "general",
+        time_range: str = "",
+        timeout: float = 15.0,
+        warnings: list[str] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[SearchHit]:
+        from ddgs import DDGS
+
+        global _DDGS_LOG_ACTIVE, _DDGS_LOG_SAVED_LEVEL
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Search cancelled.")
+
+        total_budget_s = min(24.0, max(10.0, float(timeout) * 1.6))
+        deadline = time.monotonic() + total_budget_s
+        timelimit = _DDGS_TIME_RANGE.get(time_range)
+        tiers = _build_ddgs_tiers(topic)
+
+        ddgs_logger = logging.getLogger("ddgs")
+        capture = _DDGSErrorCapture(threading.get_ident())
+
+        self._acquire_permit(deadline, cancel_event)
+        try:
+            with _DDGS_LOG_LOCK:
+                if _DDGS_LOG_ACTIVE == 0:
+                    _DDGS_LOG_SAVED_LEVEL = ddgs_logger.level
+                    if _DDGS_LOG_SAVED_LEVEL == logging.NOTSET or _DDGS_LOG_SAVED_LEVEL > logging.INFO:
+                        ddgs_logger.setLevel(logging.INFO)
+                _DDGS_LOG_ACTIVE += 1
+                ddgs_logger.addHandler(capture)
+
+            def _query(backend_str: str, per_call_timeout: int) -> list[dict[str, Any]]:
+                try:
+                    with DDGS(timeout=per_call_timeout) as client:
+                        if topic == "news":
+                            return list(
+                                client.news(
+                                    query,
+                                    max_results=max_results,
+                                    timelimit=timelimit,
+                                    backend=backend_str,
+                                )
+                                or []
+                            )
+                        return list(
+                            client.text(
+                                query,
+                                max_results=max_results,
+                                timelimit=timelimit,
+                                backend=backend_str,
+                            )
+                            or []
+                        )
+                except Exception as exc:
+                    if "no results found" in str(exc).strip().lower():
+                        return []
+                    raise
+
+            tier_errors: list[str] = []
+            total_dropped = 0
+            hits: list[SearchHit] = []
+
+            try:
+                for idx, tier in enumerate(tiers):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Search cancelled.")
+                    remaining = deadline - time.monotonic()
+                    if idx > 0 and remaining < 4.0:
+                        break
+
+                    # Two-step engines (startpage, duckduckgo news) make 2 sequential HTTP calls per query.
+                    has_two_step = any(
+                        (e in _DDGS_TWO_STEP_ENGINES) or (topic == "news" and e == "duckduckgo")
+                        for e in tier
+                    )
+                    budget_cap = int(remaining // 2) if has_two_step else int(remaining)
+                    per_call_timeout = max(4, min(6, budget_cap))
+                    backend_str = ",".join(tier)
+                    try:
+                        raw = _query(backend_str, per_call_timeout)
+                    except Exception as exc:
+                        tier_errors.append(f"{backend_str}: {exc}")
+                        continue
+
+                    parsed_hits, dropped = self._parse_hits(raw)
+                    total_dropped += dropped
+                    if parsed_hits:
+                        hits = parsed_hits
+                        break
+            finally:
+                with _DDGS_LOG_LOCK:
+                    ddgs_logger.removeHandler(capture)
+                    _DDGS_LOG_ACTIVE = max(0, _DDGS_LOG_ACTIVE - 1)
+                    if _DDGS_LOG_ACTIVE == 0:
+                        ddgs_logger.setLevel(_DDGS_LOG_SAVED_LEVEL)
+        finally:
+            self._semaphore.release()
+
+        if hits:
+            return hits
+
+        if tier_errors and total_dropped == 0:
+            raise RuntimeError("; ".join(tier_errors))
+
+        if warnings is not None:
+            if total_dropped > 0:
+                warnings.append(f"Dropped {total_dropped} invalid/relative URLs from ddgs results.")
+            if tier_errors:
+                warnings.append("ddgs backend errors: " + "; ".join(tier_errors))
+            elif capture.messages:
+                warnings.append(
+                    "Upstream search engines reported errors/throttling: " + "; ".join(capture.messages[:3])
+                )
+
+        return []
 
 
 class SearXNGBackend:
@@ -245,7 +414,7 @@ class SearXNGBackend:
             if not isinstance(item, dict):
                 continue
             url = str(item.get("url") or "").strip()
-            if not url:
+            if not _is_valid_http_url(url):
                 continue
             engines = item.get("engines") or ([item["engine"]] if item.get("engine") else [])
             src_label = f"searxng:{','.join(str(e) for e in engines[:2])}" if engines else "searxng"
@@ -364,6 +533,17 @@ class SearchRouter:
         self.ddgs = ddgs_backend if ddgs_backend is not None else DDGSBackend()
         self.searxng = searxng_backend if searxng_backend is not None else SearXNGBackend()
         self.breaker = breaker if breaker is not None else CircuitBreaker()
+        self._ddgs_accepts_warnings, self._ddgs_accepts_cancel = self._inspect_ddgs_kwargs(self.ddgs)
+
+    @staticmethod
+    def _inspect_ddgs_kwargs(backend: Any) -> tuple[bool, bool]:
+        try:
+            sig = inspect.signature(backend.search)
+        except (TypeError, ValueError, AttributeError):
+            return False, False
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return (has_varkw or "warnings" in params), (has_varkw or "cancel_event" in params)
 
     def _run_searxng(
         self,
@@ -402,30 +582,26 @@ class SearchRouter:
         topic: str,
         time_range: str,
         warnings: list[str],
+        cancel_event: threading.Event | None = None,
     ) -> list[SearchHit]:
         # Never put ddgs behind a global cooldown: ddgs rotates across multiple
         # upstream engines internally, and locking it out hurts single-user browsing.
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Search cancelled.")
+        kwargs: dict[str, Any] = {
+            "max_results": max_results,
+            "topic": topic,
+            "time_range": time_range,
+        }
+        if self._ddgs_accepts_warnings:
+            kwargs["warnings"] = warnings
+        if self._ddgs_accepts_cancel:
+            kwargs["cancel_event"] = cancel_event
         try:
-            return self.ddgs.search(
-                query,
-                max_results=max_results,
-                topic=topic,
-                time_range=time_range,
-                warnings=warnings,
-            )
-        except TypeError:
-            # Support test fakes that don't accept `warnings`.
-            try:
-                return self.ddgs.search(
-                    query,
-                    max_results=max_results,
-                    topic=topic,
-                    time_range=time_range,
-                )
-            except Exception as exc:
-                warnings.append(f"ddgs failed: {exc}")
-                return []
+            return self.ddgs.search(query, **kwargs)
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise
             warnings.append(f"ddgs failed: {exc}")
             return []
 
@@ -438,7 +614,10 @@ class SearchRouter:
         time_range: str = "",
         search_mode: str = "fallback",
         searxng_url: str = "",
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Search cancelled.")
         mode = (search_mode or "fallback").strip().lower()
         sx_url = (searxng_url or "").strip().rstrip("/")
         warnings: list[str] = []
@@ -455,7 +634,12 @@ class SearchRouter:
             results = merge_hits_fallback(sx_hits, [], max_results=max_results)
         elif mode == "ddgs" or not sx_url:
             ddgs_hits = self._run_ddgs(
-                query, max_results=max_results, topic=topic, time_range=time_range, warnings=warnings
+                query,
+                max_results=max_results,
+                topic=topic,
+                time_range=time_range,
+                warnings=warnings,
+                cancel_event=cancel_event,
             )
             if ddgs_hits:
                 backends_used.append("ddgs")
@@ -478,6 +662,7 @@ class SearchRouter:
                     topic=topic,
                     time_range=time_range,
                     warnings=warnings,
+                    cancel_event=cancel_event,
                 )
                 sx_hits = sx_fut.result()
                 ddgs_hits = ddgs_fut.result()
@@ -496,7 +681,12 @@ class SearchRouter:
             ddgs_hits: list[SearchHit] = []
             if len(sx_hits) < max_results:
                 ddgs_hits = self._run_ddgs(
-                    query, max_results=max_results, topic=topic, time_range=time_range, warnings=warnings
+                    query,
+                    max_results=max_results,
+                    topic=topic,
+                    time_range=time_range,
+                    warnings=warnings,
+                    cancel_event=cancel_event,
                 )
                 if ddgs_hits:
                     backends_used.append("ddgs")

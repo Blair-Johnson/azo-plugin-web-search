@@ -1246,3 +1246,684 @@ def test_stale_aria_ref_fails_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     with pytest.raises(ValueError, match="not in the latest snapshot"):
         mgr.act(action="click", ref="e99")
     mgr.close(shutdown_actor=True)
+
+
+def test_concurrent_camoufox_managers_use_ephemeral_profile_with_seeded_cookies_and_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+    profile_dir = tmp_path / "shared_profile"
+    primary_ff = profile_dir / "firefox-profile"
+    primary_ff.mkdir(parents=True)
+
+    # Create a real SQLite cookies.sqlite in the primary profile and hold an EXCLUSIVE lock
+    # (matching live Firefox/Camoufox) to verify seeding never hangs on SQLITE_BUSY!
+    conn = sqlite3.connect(str(primary_ff / "cookies.sqlite"))
+    conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+    conn.execute("CREATE TABLE moz_cookies (name TEXT, value TEXT)")
+    conn.execute("INSERT INTO moz_cookies VALUES ('cf_clearance', 'seeded-token')")
+    conn.commit()
+    conn.execute("BEGIN EXCLUSIVE")
+
+    # Pre-seed a stale unlocked ephemeral directory to verify reaping.
+    stale_dir = profile_dir / "ephemeral" / "session-999999-stale"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / ".ephemeral.lock").write_text("", encoding="utf-8")
+
+    launches: list[dict[str, Any]] = []
+
+    class _SimplePage:
+        url = "https://example.com/"
+        main_frame = None
+
+        def goto(self, url: str, **_kw: Any) -> Any:
+            self.url = url
+            return type("_R", (), {"status": 200, "headers": {"content-type": "text/html"}})()
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "Example"
+
+        def content(self) -> str:
+            return "<html><head><title>Example</title></head><body><main><p>" + ("word " * 30) + "</p></main></body></html>"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+        def locator(self, _sel: str) -> _FakeLocator:
+            return _FakeLocator('- document:\n  - heading "Example"')
+
+    class _SimpleCM:
+        def __init__(self, kw: dict[str, Any]) -> None:
+            self.kw = kw
+            self.page = _SimplePage()
+
+        def __enter__(self) -> Any:
+            launches.append(dict(self.kw))
+            page = self.page
+            return type("_Ctx", (), {"pages": [page], "new_page": lambda _self: page})()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    mgr_a = CamoufoxManager(profile_dir, launcher=lambda **kw: _SimpleCM(kw))
+    mgr_b = CamoufoxManager(profile_dir, launcher=lambda **kw: _SimpleCM(kw))
+    mgr_c = CamoufoxManager(profile_dir, launcher=lambda **kw: _SimpleCM(kw))
+    try:
+        mgr_a.open_url("https://example.com/a")
+        assert Path(launches[-1]["user_data_dir"]) == primary_ff
+        assert not stale_dir.exists()  # Stale unlocked ephemeral dir reaped!
+
+        # Concurrent sibling session gets an isolated ephemeral profile seeded with cookies.sqlite.
+        mgr_b.open_url("https://example.com/b")
+        eph_profile = Path(launches[-1]["user_data_dir"])
+        assert eph_profile != primary_ff
+        assert eph_profile.parent.parent == profile_dir / "ephemeral"
+        seeded_conn = sqlite3.connect(str(eph_profile / "cookies.sqlite"))
+        try:
+            rows = seeded_conn.execute("SELECT name, value FROM moz_cookies").fetchall()
+        finally:
+            seeded_conn.close()
+        assert rows == [("cf_clearance", "seeded-token")]
+
+        # Closing A frees the primary lock for C without touching live B's ephemeral dir.
+        mgr_a.close()
+        mgr_c.open_url("https://example.com/c")
+        assert Path(launches[-1]["user_data_dir"]) == primary_ff
+        assert eph_profile.exists()  # Live B was NOT reaped!
+
+        # Closing B deletes B's ephemeral dir cleanly.
+        mgr_b.close()
+        assert not eph_profile.parent.exists()
+    finally:
+        conn.close()
+        mgr_a.close()
+        mgr_b.close()
+        mgr_c.close()
+
+
+def test_external_camoufox_lock_error_falls_back_to_ephemeral_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+    seen_dirs: list[Path] = []
+
+    class _Page:
+        url = "https://example.com/"
+        main_frame = None
+
+        def goto(self, url: str, **_kw: Any) -> Any:
+            self.url = url
+            return type("_R", (), {"status": 200, "headers": {"content-type": "text/html"}})()
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "OK"
+
+        def content(self) -> str:
+            return "<html><body><main><p>" + ("content " * 25) + "</p></main></body></html>"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+        def locator(self, _sel: str) -> _FakeLocator:
+            return _FakeLocator('- document:\n  - heading "OK"')
+
+    class _CM:
+        def __init__(self, kw: dict[str, Any]) -> None:
+            self.kw = kw
+
+        def __enter__(self) -> Any:
+            seen_dirs.append(Path(self.kw["user_data_dir"]))
+            if len(seen_dirs) == 1:
+                raise RuntimeError("A copy of Camoufox is already open. Only one copy of Camoufox can be open at a time.")
+            page = _Page()
+            return type("_Ctx", (), {"pages": [page], "new_page": lambda _self: page})()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **kw: _CM(kw))
+    try:
+        res = mgr.open_url("https://example.com/")
+        assert res["blocked"] is False
+        assert len(seen_dirs) == 2
+        assert seen_dirs[0] == tmp_path / "profile" / "firefox-profile"
+        assert seen_dirs[1] != seen_dirs[0]
+        assert "ephemeral" in seen_dirs[1].parts
+    finally:
+        mgr.close()
+
+
+def test_browser_close_preempts_wedged_actor_and_prefers_browser_never_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+    entered = threading.Event()
+    unblock = threading.Event()
+    launch_count = [0]
+
+    class _OkPage:
+        url = "https://example.com/fresh"
+        main_frame = None
+
+        def goto(self, url: str, **_kw: Any) -> Any:
+            self.url = url
+            return type("_R", (), {"status": 200, "headers": {"content-type": "text/html"}})()
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "Fresh"
+
+        def content(self) -> str:
+            return "<html><body><main><p>" + ("ok " * 30) + "</p></main></body></html>"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+        def locator(self, _sel: str) -> _FakeLocator:
+            return _FakeLocator('- document:\n  - heading "Fresh"')
+
+    class _HangingThenOkCM:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def __enter__(self) -> Any:
+            if self.idx == 1:
+                entered.set()
+                unblock.wait(timeout=15.0)
+                raise RuntimeError("unblocked late")
+            page = _OkPage()
+            return type("_Ctx", (), {"pages": [page], "new_page": lambda _self: page})()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    def _launcher(**_kw: Any) -> Any:
+        launch_count[0] += 1
+        return _HangingThenOkCM(launch_count[0])
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=_launcher)
+    mgr.mark_url_preferred("https://example.com/gated")
+
+    # Speed up close wait slightly by checking real timing (< 8s, well below 20s timeout).
+    t = threading.Thread(target=lambda: _swallow(lambda: mgr.open_url("https://example.com/hang")), daemon=True)
+    t.start()
+    assert entered.wait(timeout=2.0)
+
+    # 1. prefers_browser() must NOT block while _actor_thread is wedged!
+    t0 = time.monotonic()
+    assert mgr.prefers_browser("https://example.com/gated") is True
+    assert (time.monotonic() - t0) < 0.2
+
+    # 2. Queued op cancelled via cancel_event unblocks promptly without waiting on the wedged op.
+    cancel_ev = threading.Event()
+    queued_err: list[BaseException] = []
+
+    def _run_queued() -> None:
+        try:
+            mgr.snapshot(cancel_event=cancel_ev)
+        except BaseException as exc:
+            queued_err.append(exc)
+
+    qt = threading.Thread(target=_run_queued, daemon=True)
+    qt.start()
+    time.sleep(0.1)
+    cancel_ev.set()
+    qt.join(timeout=1.0)
+    assert not qt.is_alive()
+    assert queued_err and "cancelled" in str(queued_err[0]).lower()
+
+    # 3. browser_close() preempts and detaches the wedged actor cleanly in < 6s (never 20s).
+    t_close = time.monotonic()
+    msg = mgr.close()
+    assert (time.monotonic() - t_close) < 6.5
+    assert "force-closed" in msg.lower() or "closed" in msg.lower()
+
+    # 4. Manager remains usable on a clean fresh actor thread.
+    res = mgr.open_url("https://example.com/fresh")
+    assert res["blocked"] is False
+    assert res["title"] == "Fresh"
+    unblock.set()
+    t.join(timeout=2.0)
+    mgr.close()
+
+
+def _swallow(fn: Any) -> None:
+    try:
+        fn()
+    except BaseException:
+        pass
+
+
+def test_darwin_gui_display_available_uses_console_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from azo_web_search.browser import gui_display_available
+
+    monkeypatch.setattr("azo_web_search.browser.sys.platform", "darwin")
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.setattr("azo_web_search.browser._darwin_console_gui_available", lambda: False)
+    assert gui_display_available() is False
+    monkeypatch.setattr("azo_web_search.browser._darwin_console_gui_available", lambda: True)
+    assert gui_display_available() is True
+
+
+def test_fetch_json_403_html_escalates_and_pow_and_thin_script_gates(tmp_path: Path) -> None:
+    # 1. HTTP 403 text/html on a .json URL must NOT bypass gate detection as raw JSON.
+    fetcher = CurlCffiFetcher()
+    session_403 = _FakeHttpSession([
+        _FakeHttpResponse(403, "<html><body><p>Blocked</p></body></html>", {"content-type": "text/html; charset=utf-8"})
+    ])
+    res_403 = fetcher.fetch("https://93.184.216.34/r/test/comments/abc/.json", session=session_403)
+    assert res_403.gate is not None
+    assert res_403.gate.needs_browser is True
+    assert res_403.gate.needs_human_handoff is False
+
+    # 2. HTTP 200 application/json (or empty Content-Type) on .json still returns raw JSON.
+    session_ok = _FakeHttpSession([
+        _FakeHttpResponse(200, '{"ok": true}', {"content-type": "application/json"})
+    ])
+    res_ok = fetcher.fetch("https://93.184.216.34/data.json", session=session_ok)
+    assert res_ok.content == '{"ok": true}'
+    assert res_ok.gate is not None and res_ok.gate.needs_browser is False
+
+    # 3. Ultra-thin scripted HTML (Reddit "Reddit" shell) escalates headlessly; static tiny HTML & 404 do not.
+    reddit_gate = inspect_page_gate(
+        status=200,
+        url="https://www.reddit.com/r/4kTV/comments/abc/",
+        html="<html><head><title>Reddit</title></head><body><script src='/shreddit.js'></script>Reddit</body></html>",
+        extracted_text="Reddit",
+    )
+    assert reddit_gate.needs_browser is True
+    assert reddit_gate.needs_human_handoff is False
+
+    static_tiny = inspect_page_gate(
+        status=200,
+        url="https://example.com/health",
+        html="<html><body><p>OK</p></body></html>",
+        extracted_text="OK",
+    )
+    assert static_tiny.needs_browser is False
+
+    tiny_404 = inspect_page_gate(
+        status=404,
+        url="https://example.com/missing",
+        html="<html><body><script>track()</script>Not found</body></html>",
+        extracted_text="Not found",
+    )
+    assert tiny_404.needs_browser is False
+
+    # 4. AVSForum POW_CHALLENGE_DATA HTML triggers headless escalation (not human handoff) and download() refuses to save.
+    pow_html = "<html><head><title>Checking</title></head><body><script>const POW_CHALLENGE_DATA = 'abc';</script></body></html>"
+    pow_gate = inspect_page_gate(status=200, url="https://www.avsforum.com/threads/1/", html=pow_html, extracted_text="")
+    assert pow_gate.needs_browser is True
+    assert pow_gate.needs_human_handoff is False
+
+    class _ChunkedResp:
+        status_code = 200
+        headers = {"content-type": "text/html; charset=utf-8"}
+
+        def iter_content(self, chunk_size: int = 65536) -> Any:
+            del chunk_size
+            # Split across 2 chunks to verify multi-chunk HTML probing!
+            yield b"<html><head><title>Thread</title><script>var x=1;</script></head>"
+            yield b"<body><script>const POW_CHALLENGE_DATA = 'xyz';</script></body></html>"
+
+    class _ChunkedSession:
+        def get(self, _url: str, **_kw: Any) -> Any:
+            return _ChunkedResp()
+
+    out_file = tmp_path / "thread.html"
+    dl_res = fetcher.download("https://93.184.216.34/threads/1/", path=str(out_file), session=_ChunkedSession())
+    assert dl_res.path == ""
+    assert not out_file.exists()
+    assert dl_res.gate is not None and dl_res.gate.needs_browser is True
+
+
+def test_worker_escalates_curl_92_but_never_unsafe_url_or_when_disabled(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    class _ResetFetcher(CurlCffiFetcher):
+        def fetch(self, url: str, **_kw: Any) -> Any:
+            if "127.0.0.1" in url:
+                raise UnsafeURLError("blocked")
+            raise RuntimeError("Failed to perform, curl: (92) HTTP/2 stream 1 reset by server (error 0x2 INTERNAL_ERROR)")
+
+        def download(self, url: str, **_kw: Any) -> Any:
+            raise RuntimeError("Failed to perform, curl: (92) HTTP/2 stream 1 reset by server")
+
+    class _StubBrowser(CamoufoxManager):
+        def fetch_page(self, url: str, **_kw: Any) -> dict[str, Any]:
+            calls.append(f"fetch:{url}")
+            return {"url": url, "title": "Escalated", "status": 200, "tier": "camoufox", "content": "ok", "blocked": False}
+
+        def download_url(self, url: str, **kw: Any) -> dict[str, Any]:
+            calls.append(f"dl:{url}")
+            return {"url": url, "status": 200, "path": kw.get("path", ""), "filename": "f.html", "content_type": "text/html", "bytes_written": 2, "tier": "camoufox", "blocked": False, "handoff_used": False}
+
+    svc = SidecarService(
+        profile_dir=tmp_path / "profile",
+        http_fetcher=_ResetFetcher(),
+        browser_manager=_StubBrowser(tmp_path / "profile"),
+    )
+
+    # 1. auto_escalate=True escalates curl: (92) to Camoufox for fetch and save_path.
+    res = svc.handle("web_fetch", {"url": "https://www.bestbuy.com/product/abc", "config": {"auto_escalate": True}})
+    assert res["tier"] == "camoufox"
+    res_dl = svc.handle(
+        "web_fetch",
+        {"url": "https://www.bestbuy.com/product/abc", "save_path": str(tmp_path / "bb.html"), "config": {"auto_escalate": True}},
+    )
+    assert res_dl["saved_to_disk"] is True
+    assert calls == ["fetch:https://www.bestbuy.com/product/abc", "dl:https://www.bestbuy.com/product/abc"]
+
+    # 2. auto_escalate=False re-raises curl: (92).
+    with pytest.raises(RuntimeError, match="curl: \\(92\\)"):
+        svc.handle("web_fetch", {"url": "https://www.bestbuy.com/product/abc", "config": {"auto_escalate": False}})
+
+    # 3. UnsafeURLError is NEVER escalated.
+    with pytest.raises(UnsafeURLError):
+        svc.handle("web_fetch", {"url": "http://127.0.0.1/secret", "config": {"auto_escalate": True}})
+
+
+def test_browser_download_blocks_unsolved_pow_and_handles_raw_json_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+    monkeypatch.setattr("azo_web_search.browser._JS_CHALLENGE_SETTLE_TIMEOUT_S", 0.3)
+
+    mode = ["pow"]
+
+    class _Page:
+        url = "https://www.avsforum.com/threads/1/"
+        main_frame = None
+
+        def goto(self, url: str, **_kw: Any) -> Any:
+            self.url = url
+            if mode[0] == "json":
+                return type(
+                    "_Resp",
+                    (),
+                    {
+                        "status": 200,
+                        "url": url,
+                        "headers": {"content-type": "application/json"},
+                        "body": lambda _s: b'[{"data": {"title": "TCL QM6K"}}]',
+                    },
+                )()
+            return type("_Resp", (), {"status": 200, "url": url, "headers": {"content-type": "text/html"}})()
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "PoW"
+
+        def content(self) -> str:
+            return "<html><body><script>const POW_CHALLENGE_DATA='stuck';</script></body></html>"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+    class _CM:
+        def __enter__(self) -> Any:
+            page = _Page()
+            return type("_Ctx", (), {"pages": [page], "new_page": lambda _self: page, "cookies": lambda _s, _u=None: [{"name": "a", "value": "b"}]})()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    class _ResetDownloadFetcher(CurlCffiFetcher):
+        def download(self, _url: str, **_kw: Any) -> Any:
+            raise RuntimeError("curl: (92) HTTP/2 stream 1 reset by server")
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **_kw: _CM())
+    try:
+        # 1. Cookie-backed curl: (92) falls through to Playwright, and unsolved PoW HTML is NOT written to disk!
+        dest = tmp_path / "avs.html"
+        dl = mgr.download_url(
+            "https://www.avsforum.com/threads/1/",
+            path=str(dest),
+            http_fetcher=_ResetDownloadFetcher(),
+            auto_handoff=False,
+        )
+        assert dl["blocked"] is True
+        assert dl["path"] == ""
+        assert not dest.exists()
+
+        # 2. Escalated .json URL returns raw JSON bytes rather than Firefox JSON Viewer HTML.
+        mode[0] = "json"
+        res = mgr.fetch_page("https://www.reddit.com/r/4kTV/comments/1/.json")
+        assert res["blocked"] is False
+        assert res["content"] == '[{"data": {"title": "TCL QM6K"}}]'
+    finally:
+        mgr.close()
+
+
+def test_abort_if_active_tears_down_context_and_releases_primary_profile_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+    in_goto = threading.Event()
+    killed = threading.Event()
+    exited = [0]
+
+    class _AbortablePage:
+        url = "https://example.com/"
+        main_frame = None
+
+        def goto(self, url: str, **_kw: Any) -> Any:
+            self.url = url
+            if "hang" in url:
+                in_goto.set()
+                killed.wait(timeout=5.0)
+                raise RuntimeError("Target closed")
+            return type("_R", (), {"status": 200, "headers": {"content-type": "text/html"}})()
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "OK"
+
+        def content(self) -> str:
+            return "<html><body><main>" + ("ok " * 30) + "</main></body></html>"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+        def locator(self, _sel: str) -> _FakeLocator:
+            return _FakeLocator('- document:\n  - heading "OK"')
+
+    class _AbortCM:
+        def __enter__(self) -> Any:
+            page = _AbortablePage()
+            return type("_Ctx", (), {"pages": [page], "new_page": lambda _self: page})()
+
+        def __exit__(self, *_args: Any) -> None:
+            exited[0] += 1
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **_kw: _AbortCM())
+    monkeypatch.setattr(mgr, "_force_kill_active_browser", lambda: killed.set() or True)
+    try:
+        cancel_ev = threading.Event()
+        err: list[BaseException] = []
+
+        def _run() -> None:
+            try:
+                mgr.open_url("https://example.com/hang", cancel_event=cancel_ev)
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        assert in_goto.wait(timeout=2.0)
+        cancel_ev.set()
+        assert mgr.abort_if_active(cancel_ev) is True
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert err
+
+        # Context was cleanly exited on the actor thread AND primary profile lock was released!
+        assert exited[0] == 1
+        assert mgr._cm is None
+        assert mgr._primary_lock_fd is None
+        assert mgr._active_user_data_dir is None
+    finally:
+        mgr.close(shutdown_actor=True)
+
+
+def test_settle_js_challenge_tracks_503_to_200_and_recovers_from_context_destroyed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+
+    class _TransitionPage:
+        def __init__(self) -> None:
+            self.url = "https://www.avsforum.com/threads/1/"
+            self.main_frame = self
+            self._cbs: dict[str, list[Any]] = {}
+            self._reads = 0
+            self._solved = False
+
+        def on(self, name: str, cb: Any) -> None:
+            self._cbs.setdefault(name, []).append(cb)
+
+        def remove_listener(self, name: str, cb: Any) -> None:
+            lst = self._cbs.get(name, [])
+            if cb in lst:
+                lst.remove(cb)
+
+        def goto(self, url: str, **_kw: Any) -> Any:
+            self.url = url
+            return type("_R", (), {"status": 503, "headers": {"content-type": "text/html"}})()
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            # During initial 700ms settle, PoW finishes and triggers a 200 OK navigation response.
+            if not self._solved:
+                self._solved = True
+                req = type("_Req", (), {"frame": self, "is_navigation_request": lambda _s: True})()
+                resp = type("_Resp", (), {"status": 200, "headers": {"content-type": "text/html"}, "request": req})()
+                for cb in list(self._cbs.get("response", [])):
+                    cb(resp)
+
+        def wait_for_load_state(self, _state: str, **_kw: Any) -> None:
+            return None
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "Unlocked Thread"
+
+        def content(self) -> str:
+            self._reads += 1
+            if self._reads == 1:
+                raise RuntimeError("Execution context was destroyed, most likely because of a navigation.")
+            return "<html><head><title>Unlocked Thread</title></head><body><main><p>" + ("real post " * 30) + "</p></main></body></html>"
+
+    class _CM:
+        def __enter__(self) -> Any:
+            p = _TransitionPage()
+            return type("_Ctx", (), {"pages": [p], "new_page": lambda _self: p})()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **_kw: _CM())
+    try:
+        res = mgr.fetch_page("https://www.avsforum.com/threads/1/", auto_handoff=False)
+        assert res["blocked"] is False
+        assert res["status"] == 200
+        assert "real post" in res["content"]
+    finally:
+        mgr.close(shutdown_actor=True)
+
+
+def test_download_url_skips_pdfjs_viewer_html_and_blocks_gated_api_request_html(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("azo_web_search.browser.validate_url", lambda u, **_kw: u)
+
+    class _PdfViewerPage:
+        url = "https://example.com/report.pdf"
+        main_frame = None
+
+        def goto(self, url: str, **_kw: Any) -> Any:
+            self.url = url
+            return type("_R", (), {"status": 200, "headers": {"content-type": "text/html"}})()
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "report.pdf"
+
+        def content(self) -> str:
+            return '<html><body><div id="viewerContainer">PDF.js viewer chrome ' + ("x" * 200) + "</div></body></html>"
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+    class _GatedApiReq:
+        def get(self, url: str, **_kw: Any) -> Any:
+            return type(
+                "_ApiResp",
+                (),
+                {
+                    "status": 200,
+                    "url": url,
+                    "headers": {"content-type": "text/html"},
+                    "body": lambda _s: b"<html><body><script>const POW_CHALLENGE_DATA='gate';</script></body></html>",
+                    "dispose": lambda _s: None,
+                },
+            )()
+
+    class _CM:
+        def __enter__(self) -> Any:
+            p = _PdfViewerPage()
+            return type(
+                "_Ctx",
+                (),
+                {
+                    "pages": [p],
+                    "new_page": lambda _self: p,
+                    "cookies": lambda _s, _u=None: [],
+                    "request": _GatedApiReq(),
+                },
+            )()
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    class _EmptyFetcher(CurlCffiFetcher):
+        def download(self, url: str, **_kw: Any) -> Any:
+            from azo_web_search.fetch import DownloadResult, GateInspection
+
+            return DownloadResult(url=url, status=403, content_type="text/html", gate=GateInspection(needs_browser=True))
+
+    mgr = CamoufoxManager(tmp_path / "profile", launcher=lambda **_kw: _CM())
+    try:
+        dest = tmp_path / "report.pdf"
+        res = mgr.download_url(
+            "https://example.com/report.pdf",
+            path=str(dest),
+            http_fetcher=_EmptyFetcher(),
+            auto_handoff=False,
+        )
+        # Must NOT write Firefox's #viewerContainer HTML AND must block gated context.request.get HTML!
+        assert res["blocked"] is True
+        assert res["path"] == ""
+        assert not dest.exists()
+    finally:
+        mgr.close(shutdown_actor=True)

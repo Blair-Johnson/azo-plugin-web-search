@@ -506,6 +506,12 @@ class IpcDriverServer:
         def _on_timeout() -> None:
             timed_out.set()
             cancel_ev.set()
+            abort_fn = getattr(getattr(self.service, "browser", None), "abort_if_active", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn(cancel_ev)
+                except Exception:
+                    pass
             _settle({
                 "status": "failed",
                 "source": "driver",

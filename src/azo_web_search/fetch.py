@@ -16,12 +16,13 @@ import time
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
-from azo_web_search.security import validate_url
+from azo_web_search.security import UnsafeURLError, validate_url
 
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_BINARY_ATTACHMENT_BYTES = 20 * 1024 * 1024
 DEFAULT_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
+HTML_DOWNLOAD_PROBE_BYTES = 128 * 1024
 MAX_REDIRECTS = 8
 
 _CHALLENGE_TITLE_RE = re.compile(
@@ -53,6 +54,12 @@ _CHALLENGE_FRAME_MARKERS: tuple[str, ...] = (
     "geo.captcha-delivery.com",
 )
 _LOGIN_PATH_MARKERS: tuple[str, ...] = ("/login", "/signin", "/sign-in", "/auth/login", "/sso/")
+_JS_CHALLENGE_MARKERS: tuple[str, ...] = (
+    "pow_challenge_data",
+    "js_challenge",
+    "anubis_challenge",
+    "checking your browser before accessing",
+)
 _JS_SHELL_MARKERS: tuple[str, ...] = (
     "you need to enable javascript to run this app",
     "please enable javascript",
@@ -60,6 +67,28 @@ _JS_SHELL_MARKERS: tuple[str, ...] = (
     "enable javascript and cookies to continue",
     "__next_data__",
 )
+
+_ESCALATABLE_CURL_CODES: frozenset[int] = frozenset({16, 35, 52, 56, 92})
+_ESCALATABLE_CURL_MSG_RE = re.compile(
+    r"(curl:\s*\((?:16|35|52|56|92)\)|http/2\s+stream\s+\d+\s+reset|err_http2_protocol_error)",
+    re.IGNORECASE,
+)
+
+
+def is_escalatable_http_error(exc: BaseException) -> bool:
+    """Return True iff *exc* is a transport/protocol anti-bot reset safe to retry via Camoufox."""
+    if isinstance(exc, (UnsafeURLError, FileExistsError, PermissionError, ValueError, TimeoutError)):
+        return False
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        if code == 60:  # CURLE_PEER_FAILED_VERIFICATION / CertificateVerifyError
+            return False
+        if code in _ESCALATABLE_CURL_CODES:
+            return True
+    msg = str(exc)
+    if "cancelled" in msg.lower():
+        return False
+    return bool(_ESCALATABLE_CURL_MSG_RE.search(msg))
 
 
 @dataclass
@@ -447,6 +476,7 @@ def inspect_page_gate(
     html: str,
     extracted_text: str,
     frame_urls: Sequence[str] = (),
+    allow_thin_script_escalation: bool = True,
 ) -> GateInspection:
     """Classify whether a page is normal, needs headless JS render, or needs user handoff."""
     lower_html = (html or "").lower()
@@ -487,7 +517,18 @@ def inspect_page_gate(
             reason=f"HTTP {status} response with thin content; escalating to Camoufox.",
         )
 
-    # 4. JS-only SPA shell with minimal extracted text.
+    # 3b. Automated JS/PoW challenge (solvable by headless Camoufox without human handoff).
+    if (
+        any(marker in lower_html for marker in _JS_CHALLENGE_MARKERS)
+        or "js_challenge=" in lower_url
+    ) and text_len < 1200:
+        return GateInspection(
+            needs_browser=True,
+            needs_human_handoff=False,
+            reason="JavaScript/PoW challenge detected; escalating to Camoufox.",
+        )
+
+    # 4. JS-only SPA shell or ultra-thin scripted HTML with minimal extracted text.
     if text_len < 220 and (
         any(marker in lower_html for marker in _JS_SHELL_MARKERS)
         or ('id="root"' in lower_html or 'id="app"' in lower_html or 'id="__next"' in lower_html)
@@ -496,6 +537,18 @@ def inspect_page_gate(
             needs_browser=True,
             needs_human_handoff=False,
             reason="JavaScript-rendered shell detected; escalating to Camoufox.",
+        )
+
+    if (
+        allow_thin_script_escalation
+        and status < 400
+        and text_len < 50
+        and ("<script" in lower_html or "<noscript" in lower_html)
+    ):
+        return GateInspection(
+            needs_browser=True,
+            needs_human_handoff=False,
+            reason="Ultra-thin scripted HTML shell detected; escalating to Camoufox.",
         )
 
     return GateInspection(needs_browser=False, needs_human_handoff=False)
@@ -517,10 +570,14 @@ _RAW_TEXT_MIME_TYPES: frozenset[str] = frozenset({
 
 def _is_raw_text_response(content_type: str, url: str) -> bool:
     mime = content_type.split(";", 1)[0].strip().lower()
-    if mime in _RAW_TEXT_MIME_TYPES or mime.endswith(("+xml", "+json")):
+    if mime in _RAW_TEXT_MIME_TYPES or (
+        mime != "application/xhtml+xml" and mime.endswith(("+xml", "+json"))
+    ):
         return True
-    lower_path = urlparse(url).path.lower()
-    return lower_path.endswith((".svg", ".xml", ".json", ".txt", ".md", ".csv"))
+    if not mime or mime == "application/octet-stream":
+        lower_path = urlparse(url).path.lower()
+        return lower_path.endswith((".svg", ".xml", ".json", ".txt", ".md", ".csv"))
+    return False
 
 
 class CurlCffiFetcher:
@@ -804,21 +861,44 @@ class CurlCffiFetcher:
                 )
 
             chunks_iter = self._iter_response_chunks(resp)
-            first_chunk = b""
-            for chunk in chunks_iter:
-                if chunk:
-                    first_chunk = chunk
-                    break
+            initial_chunks: list[bytes] = []
+            buffered_bytes = 0
+            probe_reached_eof = False
+            if mime == "text/html":
+                probe_reached_eof = True
+                for chunk in chunks_iter:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Download cancelled.")
+                    if not chunk:
+                        continue
+                    initial_chunks.append(chunk)
+                    buffered_bytes += len(chunk)
+                    if max_bytes > 0 and buffered_bytes > max_bytes:
+                        limit_mb = max_bytes / (1024 * 1024)
+                        raise ValueError(
+                            f"Download exceeded web_search.max_download_mb ({limit_mb:g} MB) and was aborted."
+                        )
+                    if buffered_bytes >= HTML_DOWNLOAD_PROBE_BYTES:
+                        probe_reached_eof = False
+                        break
+            else:
+                for chunk in chunks_iter:
+                    if chunk:
+                        initial_chunks.append(chunk)
+                        break
 
-            # If a non-HTML download URL returned an HTML challenge/login gate instead of the file,
-            # signal browser escalation rather than saving an HTML error page under a .pdf filename.
-            if mime == "text/html" and first_chunk:
-                probe_text = first_chunk[:65536].decode("utf-8", errors="replace")
+            # If a download URL returned an HTML challenge/login/PoW gate instead of the target content,
+            # signal browser escalation rather than saving a challenge page to disk.
+            if mime == "text/html" and initial_chunks:
+                probe_bytes = b"".join(initial_chunks)[:HTML_DOWNLOAD_PROBE_BYTES]
+                probe_text = probe_bytes.decode("utf-8", errors="replace")
+                allow_thin = probe_reached_eof or ("</body>" in probe_text.lower())
                 gate = inspect_page_gate(
                     status=status,
                     url=current,
                     html=probe_text,
                     extracted_text=extract_markdown(probe_text, url=current),
+                    allow_thin_script_escalation=allow_thin,
                 )
                 if gate.needs_browser or gate.needs_human_handoff:
                     return DownloadResult(
@@ -871,16 +951,16 @@ class CurlCffiFetcher:
 
             _emit_progress(force=True)
             with part_path.open("wb") as fh:
-                if first_chunk:
+                for chunk in initial_chunks:
                     if cancel_event is not None and cancel_event.is_set():
                         raise RuntimeError("Download cancelled.")
-                    bytes_written += len(first_chunk)
+                    bytes_written += len(chunk)
                     if max_bytes > 0 and bytes_written > max_bytes:
                         limit_mb = max_bytes / (1024 * 1024)
                         raise ValueError(
                             f"Download exceeded web_search.max_download_mb ({limit_mb:g} MB) and was aborted."
                         )
-                    fh.write(first_chunk)
+                    fh.write(chunk)
                     _emit_progress()
 
                 for chunk in chunks_iter:

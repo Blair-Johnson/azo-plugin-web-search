@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from azo_web_search.browser import CamoufoxManager
-from azo_web_search.fetch import CurlCffiFetcher
+from azo_web_search.fetch import CurlCffiFetcher, is_escalatable_http_error
 from azo_web_search.search import SearchRouter
 
 
@@ -87,6 +87,7 @@ class SidecarService:
                 time_range=str(params.get("time_range") or ""),
                 search_mode=str(cfg.get("search_mode") or "fallback"),
                 searxng_url=str(cfg.get("searxng_url") or ""),
+                cancel_event=cancel_event,
             )
 
         if method == "web_fetch":
@@ -111,16 +112,37 @@ class SidecarService:
                     )
                     return {**res, "saved_to_disk": True}
 
-                dl_res = self.http_fetcher.download(
-                    url,
-                    path=save_path,
-                    cwd=cwd,
-                    overwrite=overwrite,
-                    max_bytes=max_download_bytes,
-                    allow_private_network=allow_private,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                )
+                try:
+                    dl_res = self.http_fetcher.download(
+                        url,
+                        path=save_path,
+                        cwd=cwd,
+                        overwrite=overwrite,
+                        max_bytes=max_download_bytes,
+                        allow_private_network=allow_private,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                except Exception as exc:
+                    if (
+                        auto_escalate
+                        and is_escalatable_http_error(exc)
+                        and not (cancel_event is not None and cancel_event.is_set())
+                    ):
+                        res = self.browser.download_url(
+                            url,
+                            path=save_path,
+                            cwd=cwd,
+                            overwrite=overwrite,
+                            max_bytes=max_download_bytes,
+                            allow_private_network=allow_private,
+                            auto_handoff=auto_handoff,
+                            http_fetcher=self.http_fetcher,
+                            on_progress=on_progress,
+                            cancel_event=cancel_event,
+                        )
+                        return {**res, "saved_to_disk": True}
+                    raise
                 gate = dl_res.gate
                 if not dl_res.path and gate is not None and (gate.needs_browser or gate.needs_human_handoff) and auto_escalate:
                     res = self.browser.download_url(
@@ -174,7 +196,22 @@ class SidecarService:
                     cancel_event=cancel_event,
                 )
 
-            http_res = self.http_fetcher.fetch(url, allow_private_network=allow_private)
+            try:
+                http_res = self.http_fetcher.fetch(url, allow_private_network=allow_private)
+            except Exception as exc:
+                if (
+                    auto_escalate
+                    and is_escalatable_http_error(exc)
+                    and not (cancel_event is not None and cancel_event.is_set())
+                ):
+                    return self.browser.fetch_page(
+                        url,
+                        allow_private_network=allow_private,
+                        auto_handoff=auto_handoff,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                raise
             gate = http_res.gate
             if gate is not None and gate.needs_browser and auto_escalate:
                 return self.browser.fetch_page(
@@ -221,7 +258,7 @@ class SidecarService:
             )
 
         if method == "browser_snapshot":
-            return self.browser.snapshot(mode=str(params.get("mode") or "aria"))
+            return self.browser.snapshot(mode=str(params.get("mode") or "aria"), cancel_event=cancel_event)
 
         if method == "browser_act":
             return self.browser.act(

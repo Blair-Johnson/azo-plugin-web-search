@@ -622,3 +622,38 @@ def test_run_driver_shell_launcher_roundtrip(tmp_path: Path) -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=2.0)
+
+
+def test_op_timeout_invokes_browser_abort_if_active(tmp_path: Path) -> None:
+    aborted: list[threading.Event] = []
+    release = threading.Event()
+
+    def _handler(
+        method: str,
+        _params: dict[str, Any],
+        _on_progress: Any,
+        cancel_event: threading.Event | None,
+    ) -> dict[str, Any]:
+        del method, cancel_event
+        release.wait(timeout=5.0)
+        return {"ok": True}
+
+    svc = _StubService(_handler)
+    svc.browser.abort_if_active = lambda ev: aborted.append(ev) or True  # type: ignore[attr-defined]
+    harness = _PipeHarness(svc, scratch_dir=tmp_path / "scratch", op_timeout_override=0.15)
+    try:
+        harness.send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "driver/execute",
+            "params": {"op_id": "t:1", "effect_id": "web_search.browser_open", "req": {"url": "https://example.com"}},
+        })
+        assert harness.recv()["result"] == {"ok": True}
+        term = harness.recv(timeout=2.0)
+        assert term["params"]["outcome"]["status"] == "failed"
+        assert "timed out" in term["params"]["outcome"]["error"]
+        assert len(aborted) == 1
+        assert aborted[0].is_set()
+    finally:
+        release.set()
+        harness.close()
